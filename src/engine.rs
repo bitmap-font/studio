@@ -627,7 +627,9 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                     for &(seg, tail, foot) in &sk.hooks {
                         let run = x[tail.0].abs_diff(x[foot.0]);
                         let fy = row(foot).0;
-                        if fy > run {
+                        // a thick tail needs some upright left above it, or the hook reads as another bar
+                        let upright = if pen.ty > 1 { pen.ty } else { 0 };
+                        if fy > run + upright {
                             tails.push((tail, fy - run));
                         } else {
                             // too short for a tail: straighten it
@@ -786,7 +788,8 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                         .iter()
                         .filter(|(l, r)| {
                             let bottom = (at(*l).0 + at(*l).1).max(at(*r).0 + at(*r).1).min(height) - 1;
-                            !(x[l.0] + pen.tx..x[r.0]).any(|px| !bitmap.get(px, bottom))
+                            // the arms must stand apart over the height of one stroke
+                            (0..pen.ty).any(|up| bottom < up || !(x[l.0] + pen.tx..x[r.0]).any(|px| !bitmap.get(px, bottom - up)))
                         })
                         .count();
                     // without its ears a ㅂ is a ㅁ, however open the box stays
