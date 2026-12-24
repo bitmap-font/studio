@@ -170,8 +170,11 @@ pub fn write(font: &Font, family: &str, timestamp: i64) -> Vec<u8> {
     let ascent = unit * v.draw.1 as i32;
     let descent = upem - ascent;
 
+    // .notdef, the syllables, then an empty glyph for the space
+    let space = Bitmap::new(v.draw.0, v.draw.1);
     let outlines: Vec<Outline> = std::iter::once(&notdef(v.draw))
         .chain(font.glyphs.iter().map(|g| &g.bitmap))
+        .chain([&space])
         .map(|b| outline(b, unit))
         .collect();
     let count = outlines.len() as u16;
@@ -221,7 +224,7 @@ pub fn write(font: &Font, family: &str, timestamp: i64) -> Vec<u8> {
         u32be(&mut os2, bits); // Hangul Syllables
     }
     os2.extend(*b"BTKD");
-    words(&mut os2, &[0x00C0, first as i32, last as i32, ascent, -descent, 0, ascent, descent]);
+    words(&mut os2, &[0x00C0, 0x20, last as i32, ascent, -descent, 0, ascent, descent]);
     u32be(&mut os2, 1 << 19); // code page 949
     u32be(&mut os2, 0);
     words(&mut os2, &[ascent / 2, ascent, 0, 0x20, 0]);
@@ -231,9 +234,13 @@ pub fn write(font: &Font, family: &str, timestamp: i64) -> Vec<u8> {
     u32be(&mut cmap, 20);
     words(&mut cmap, &[3, 1]);
     u32be(&mut cmap, 20);
-    // format 4: the syllable block and the required terminator segment
-    words(&mut cmap, &[4, 32, 0, 4, 4, 1, 0]);
-    words(&mut cmap, &[last as i32, 0xFFFF, 0, first as i32, 0xFFFF, 1 - first as i32, 1, 0, 0]);
+    // format 4: the space, the syllable block and the required terminator segment
+    words(&mut cmap, &[4, 40, 0, 6, 4, 1, 2]);
+    let to_space = count as i32 - 1 - 0x20;
+    words(
+        &mut cmap,
+        &[0x20, last as i32, 0xFFFF, 0, 0x20, first as i32, 0xFFFF, to_space, 1 - first as i32, 1, 0, 0, 0],
+    );
 
     let style = "Regular";
     let postscript: String = family.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>() + "-" + style;

@@ -103,7 +103,7 @@ fn run(args: &Args) -> Result<bool, String> {
             "{} {} bytes, {} glyphs; identical: {} groups / {syllables} syllables ({})",
             path.display(),
             bytes.len(),
-            font.glyphs.len() + 1,
+            font.glyphs.len() + 2,
             groups.len(),
             duplicates_path.display()
         );

@@ -142,14 +142,20 @@ fn builds_are_byte_identical_and_render_like_the_engine() {
         assert_eq!(file, std::fs::read(out[1].0.join(&name)).unwrap(), "{name} differs between two builds");
 
         let face = library.new_memory_face(file.clone(), 0).unwrap();
-        // 11172 syllables and .notdef
-        assert_eq!(face.num_glyphs(), 11173);
+        // 11172 syllables, .notdef and the space
+        assert_eq!(face.num_glyphs(), 11174);
         face.set_pixel_sizes(0, font.variant.cell.1 as u32).unwrap();
         for (i, c) in syllables.chars().enumerate() {
             assert_eq!(freetype_cell(&face, font, c), expected(font, i), "FreeType draws {c} differently in {name}");
         }
         face.load_glyph(0, LoadFlag::RENDER | LoadFlag::TARGET_MONO).unwrap();
         assert!(face.glyph().bitmap().rows() > 0, ".notdef is blank");
+
+        // a space is as wide as a syllable and inks nothing, in both rasterisers
+        face.set_pixel_sizes(0, font.variant.cell.1 as u32).unwrap();
+        let blank = vec![0; font.variant.cell.1];
+        assert_eq!(freetype_cell(&face, font, ' '), blank, "{name}");
+        assert_eq!(harfbuzz_cells(&file, font, " "), [blank], "{name}");
 
         let drawn = harfbuzz_cells(&file, font, &syllables);
         assert_eq!(drawn.len(), 11172);
