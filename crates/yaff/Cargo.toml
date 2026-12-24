@@ -1,8 +1,0 @@
-[package]
-name = "yaff"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-snafu.workspace = true
-winnow = "0.6.20"
