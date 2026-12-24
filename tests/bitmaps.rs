@@ -89,3 +89,34 @@ fn the_initial_pair_of_digeut_stays_apart_from_the_single_one() {
         .collect();
     assert!(near.is_empty(), "ㄷ/ㄸ: {} pairs, e.g. {:?}", near.len(), &near[..near.len().min(8)]);
 }
+
+/// Every two syllables that differ in one jamo, in the thick variants. Some are bound to be close
+/// (ㅂ and ㅃ in a narrow box); the ceilings keep a change from buying one look-alike with another.
+#[test]
+fn syllables_one_jamo_apart_stay_told_apart() {
+    let (_, fonts) = load();
+    let mut report = String::new();
+    for (id, most) in [("8x2", 5332), ("16", 2784)] {
+        let glyphs = &variant(&fonts, id).glyphs;
+        let mut near = Vec::new();
+        for (i, a) in glyphs.iter().enumerate() {
+            let (o, v, c) = decompose(a.char);
+            for (j, b) in glyphs.iter().enumerate().skip(i + 1) {
+                let (p, w, d) = decompose(b.char);
+                if usize::from(o != p) + usize::from(v != w) + usize::from(c != d) != 1 {
+                    continue;
+                }
+                let apart: u32 = a.bitmap.rows.iter().zip(&glyphs[j].bitmap.rows).map(|(x, y)| (x ^ y).count_ones()).sum();
+                if apart <= 8 {
+                    near.push((apart, a.char, b.char));
+                }
+            }
+        }
+        near.sort_unstable();
+        if near.len() > most {
+            let worst: Vec<String> = near.iter().take(8).map(|(n, a, b)| format!("{a}{b}:{n}")).collect();
+            report += &format!("variant {id}: {} pairs within 8 px (ceiling {most}), e.g. {worst:?}\n", near.len());
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}

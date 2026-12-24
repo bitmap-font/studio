@@ -3,9 +3,10 @@
 //! Each part takes what the parts before it left over. A frame (the split sizes) is chosen once per
 //! vowel and coda, by the summed score of all 19 onsets, so syllables sharing a frame line up.
 
-use std::collections::hash_map::{DefaultHasher, Entry};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
 use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, COUNTER, DISTINCT, LAST_RESORT, LOST, SHARE, TERMS};
@@ -633,27 +634,99 @@ fn apart(a: &Bitmap, b: &Bitmap) -> u32 {
     a.rows.iter().zip(&b.rows).map(|(a, b)| (a ^ b).count_ones()).sum()
 }
 
-/// The syllables of the frames chosen so far, under the two parts each shares with a neighbour:
-/// onset and coda (other vowels), and onset and vowel (other codas).
-type Drawn = HashMap<(char, Option<char>, Option<char>), Vec<Bitmap>>;
+/// Frames are chosen for each of these.
+type VowelCoda = (char, Option<char>);
 
-fn neighbours(onset: char, vowel: char, coda: Option<char>) -> [(char, Option<char>, Option<char>); 2] {
-    [(onset, None, coda), (onset, Some(vowel), None)]
+/// The syllable of every onset in one frame; `None` where a part has no room.
+type Row = Vec<Option<Bitmap>>;
+
+fn row(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame) -> Row {
+    ONSETS.iter().map(|&o| compose(pieces, o, stages, frame).ok().map(|c| c.bitmap)).collect()
 }
 
-/// How many onsets would read, in this frame, like a syllable another vowel or coda already has.
-fn alike_syllables(pieces: &mut Pieces, vowel: char, stages: [Option<char>; 3], frame: Frame, drawn: &Drawn) -> usize {
-    ONSETS
-        .iter()
-        .filter(|&&onset| {
-            let Ok(syllable) = compose(pieces, onset, stages, frame) else { return false };
-            let others = neighbours(onset, vowel, stages[0]).into_iter().filter_map(|key| drawn.get(&key)).flatten();
-            others.into_iter().any(|other| apart(&syllable.bitmap, other) <= NEAR)
-        })
-        .count()
+/// Hands `see` the pixels between every two syllables of this frame that one jamo tells apart,
+/// always in the same order: the onsets among themselves, then each against the other vowels and
+/// the other codas, as `drawn` has them. It also says whether the other one can no longer move: an
+/// onset of this frame, or a syllable whose frame is in `chosen`.
+fn distances(
+    pieces: &mut Pieces,
+    (vowel, coda): VowelCoda,
+    stages: [Option<char>; 3],
+    frame: Frame,
+    (drawn, chosen): (&HashMap<VowelCoda, Row>, &Chosen),
+    mut see: impl FnMut(u32, bool) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let vowels = VOWELS.into_iter().filter(|&v| v != vowel).map(|v| (v, coda));
+    let codas = std::iter::once(None).chain(CODAS.into_iter().map(Some)).filter(|&c| c != coda).map(|c| (vowel, c));
+    let others: Vec<(&Row, bool)> = vowels.chain(codas).map(|key| (&drawn[&key], chosen.contains_key(&key))).collect();
+    let mut before: Row = Vec::new();
+    for (i, onset) in ONSETS.into_iter().enumerate() {
+        let syllable = compose(pieces, onset, stages, frame).ok().map(|c| c.bitmap);
+        for (other, fixed) in before.iter().map(|b| (b, true)).chain(others.iter().map(|&(row, fixed)| (&row[i], fixed))) {
+            // a part without room has paid for itself in the frame's cost
+            let pixels = match (&syllable, other) {
+                (Some(a), Some(b)) => apart(a, b),
+                _ => u32::MAX,
+            };
+            see(pixels, fixed)?;
+        }
+        before.push(syllable);
+    }
+    ControlFlow::Continue(())
 }
 
-fn choose_frame(pieces: &mut Pieces, vowel: char, stages: [Option<char>; 3], drawn: &Drawn) -> Option<FrameChoice> {
+/// The penalty for two pictures this many pixels apart: more the closer they are within `NEAR`.
+fn crowded(apart: u32) -> f64 {
+    ALIKE * f64::from((NEAR + 1).saturating_sub(apart))
+}
+
+/// The frame to use instead of the cheapest, judged on whole syllables: boxes of different sizes
+/// can put two jamo in nearly the same place, which nothing before this sees. Another frame may win
+/// by being told apart better from the syllables that are settled (those still to be chosen can
+/// move away themselves). It may not bring within `NEAR` two syllables that the cheapest keeps
+/// plainly apart, more than twice as far: one pair pulled apart is no reason to push another
+/// together.
+fn told_apart(pieces: &mut Pieces, key: VowelCoda, stages: [Option<char>; 3], ranked: &[Ranked], syllables: (&HashMap<VowelCoda, Row>, &Chosen)) -> Ranked {
+    let mut best = ranked[0];
+    let mut base = Vec::new();
+    let mut paid = 0.0;
+    let _ = distances(pieces, key, stages, best.0, syllables, |d, fixed| {
+        base.push(d);
+        if fixed {
+            paid += crowded(d);
+        }
+        ControlFlow::Continue(())
+    });
+    best.2 += paid;
+    for &(frame, penalty, total) in &ranked[1..] {
+        // the penalty only adds, so no frame dearer than the best so far can win
+        if total >= best.2 {
+            break;
+        }
+        let (mut with, mut at) = (total, 0);
+        let kept = distances(pieces, key, stages, frame, syllables, |d, fixed| {
+            let closer = d <= NEAR && base[at] > 2 * NEAR;
+            (with, at) = (with + if fixed { crowded(d) } else { 0.0 }, at + 1);
+            if closer || with >= best.2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        if kept.is_continue() {
+            best = (frame, penalty, with);
+        }
+    }
+    best
+}
+
+type Chosen = HashMap<VowelCoda, Arc<FrameChoice>>;
+
+/// (frame, its own gap and proportion penalty, total)
+type Ranked = (Frame, f64, f64);
+
+/// Every frame that has boxes, cheapest first.
+fn rank_frames(pieces: &mut Pieces, stages: [Option<char>; 3]) -> Vec<Ranked> {
     let project = pieces.project;
     let variant = pieces.variant;
     let pen = variant.pen;
@@ -688,7 +761,7 @@ fn choose_frame(pieces: &mut Pieces, vowel: char, stages: [Option<char>; 3], dra
     let mut part_costs = vec![None; 3 * area];
     let mut onset_costs = vec![None; area];
 
-    let mut all: Vec<(Frame, f64, f64)> = Vec::new();
+    let mut all: Vec<Ranked> = Vec::new();
     for (a, &first) in options[0].iter().enumerate() {
         for (b, &second) in options[1].iter().enumerate() {
             for (c, &third) in options[2].iter().enumerate() {
@@ -718,27 +791,7 @@ fn choose_frame(pieces: &mut Pieces, vowel: char, stages: [Option<char>; 3], dra
     }
     // ties keep the enumeration order: wider gaps before narrower, smaller parts before larger
     all.sort_by(|a, b| a.2.total_cmp(&b.2));
-    let (mut frame, mut penalty, mut total) = *all.first()?;
-    // Boxes of different sizes can still put two vowels in nearly the same place, which only the
-    // whole syllables show. That only adds, so no frame dearer than the best so far can win.
-    if engine::thick(pen) {
-        total += ALIKE * alike_syllables(pieces, vowel, stages, frame, drawn) as f64;
-        for &(f, p, t) in &all[1..] {
-            if t >= total {
-                break;
-            }
-            let t = t + ALIKE * alike_syllables(pieces, vowel, stages, f, drawn) as f64;
-            if t < total {
-                (frame, penalty, total) = (f, p, t);
-            }
-        }
-    }
-    Some(FrameChoice {
-        frame,
-        penalty,
-        total,
-        others: all.iter().filter(|a| a.0 != frame).take(4).map(|a| (a.0, a.2)).collect(),
-    })
+    all
 }
 
 #[derive(Debug)]
@@ -769,38 +822,64 @@ pub fn syllables() -> impl Iterator<Item = char> {
     '가'..='힣'
 }
 
+/// One frame per vowel and coda: the cheapest for all onsets, and with a thick pen the best told
+/// apart (see [`told_apart`]). `Err` is a syllable no frame has boxes for.
+fn choose_frames(pieces: &mut Pieces) -> Result<Chosen, char> {
+    let project = pieces.project;
+    let mut keys = Vec::new();
+    for (v, vowel) in VOWELS.into_iter().enumerate() {
+        for (t, coda) in std::iter::once(None).chain(CODAS.into_iter().map(Some)).enumerate() {
+            let stages = stages(project, vowel, coda);
+            let ranked = rank_frames(pieces, stages);
+            if ranked.is_empty() {
+                return Err(char::from_u32((0xAC00 + 28 * v + t) as u32).expect("a syllable"));
+            }
+            keys.push(((vowel, coda), stages, ranked));
+        }
+    }
+    let thick = engine::thick(pieces.variant.pen);
+    // every syllable in its cheapest frame, so a choice also sees those still to be chosen
+    let mut drawn = HashMap::new();
+    if thick {
+        for (key, stages, ranked) in &keys {
+            drawn.insert(*key, row(pieces, *stages, ranked[0].0));
+        }
+    }
+    let mut chosen = Chosen::new();
+    for (key, stages, ranked) in &keys {
+        let (frame, penalty, total) = if thick {
+            told_apart(pieces, *key, *stages, ranked, (&drawn, &chosen))
+        } else {
+            ranked[0]
+        };
+        if thick {
+            drawn.insert(*key, row(pieces, *stages, frame));
+        }
+        let others = ranked.iter().filter(|r| r.0 != frame).take(4).map(|r| (r.0, r.2)).collect();
+        chosen.insert(*key, Arc::new(FrameChoice { frame, penalty, total, others }));
+    }
+    Ok(chosen)
+}
+
 fn typeset_variant(project: &Project, variant: &Variant, cache: &Cache) -> Result<Font, Diag> {
     let mut pieces = Pieces::new(project, variant, cache);
-    let mut frames: HashMap<(char, Option<char>), Arc<FrameChoice>> = HashMap::new();
-    let mut drawn = Drawn::new();
+    let fail = |c: char, what: String| {
+        let (onset, ..) = decompose(c);
+        Diag::error(
+            &project.jamo[&onset.to_string()].file,
+            1,
+            format!("cannot compose `{c}` in variant `{}`: {what}", variant.id),
+        )
+    };
+    let frames = choose_frames(&mut pieces).map_err(|c| fail(c, "no frame fits the drawing area".into()))?;
     let mut glyphs = Vec::with_capacity(11172);
     for c in syllables() {
         let (onset, vowel, coda) = decompose(c);
         let stages = stages(project, vowel, coda);
-        let fail = |what: String| {
-            Diag::error(
-                &project.jamo[&onset.to_string()].file,
-                1,
-                format!("cannot compose `{c}` in variant `{}`: {what}", variant.id),
-            )
-        };
-        let frame = match frames.entry((vowel, coda)) {
-            Entry::Occupied(e) => e.get().clone(),
-            Entry::Vacant(e) => {
-                let choice = choose_frame(&mut pieces, vowel, stages, &drawn).ok_or_else(|| fail("no frame fits the drawing area".into()))?;
-                for onset in ONSETS {
-                    if let Ok(syllable) = compose(&mut pieces, onset, stages, choice.frame) {
-                        for key in neighbours(onset, vowel, coda) {
-                            drawn.entry(key).or_default().push(syllable.bitmap.clone());
-                        }
-                    }
-                }
-                e.insert(Arc::new(choice)).clone()
-            }
-        };
+        let frame = frames[&(vowel, coda)].clone();
         let Composed { mut bitmap, parts } = compose(&mut pieces, onset, stages, frame.frame).map_err(|at| {
             let (jamo, r) = at.expect("a chosen frame has boxes");
-            fail(format!("`{jamo}` does not fit {}x{}", r.w, r.h))
+            fail(c, format!("`{jamo}` does not fit {}x{}", r.w, r.h))
         })?;
         let score = -frame.penalty - parts.iter().map(|(_, p)| p.cost()).sum::<f64>();
         let replaced = project
