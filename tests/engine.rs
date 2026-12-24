@@ -1,6 +1,6 @@
 //! A letter is read by its insides: strokes are thinned before a ring or box fills up.
 
-use bitkodi::engine::{render, Neighbor, Pen, Weights};
+use bitkodi::engine::{render, Neighbor, Pen, Weights, LAST_RESORT, TERMS, UNREADABLE};
 use bitkodi::source::parse;
 
 const BOLD: Pen = Pen { tx: 2, ty: 2, gap: 2, min_gap: 1 };
@@ -52,5 +52,28 @@ fn a_stem_can_lean_to_either_side_among_the_candidates() {
     let pictures: Vec<String> = render(&shape, 5, 3, pen, Neighbor::None, &Weights::default(), 6).iter().map(|c| c.bitmap.text()).collect();
     for leaning in [".#...\n.#...\n#####\n", "...#.\n...#.\n#####\n"] {
         assert!(pictures.iter().any(|p| p == leaning), "{leaning} not in {pictures:?}");
+    }
+}
+
+/// Where no gap is kept, strokes may touch, but not so far that two read as one of double width.
+#[test]
+fn strokes_touching_over_more_than_half_of_the_longer_one_cannot_be_read() {
+    let wide = Pen { tx: 2, ty: 1, gap: 1, min_gap: 0 };
+    // two parallel strokes in a box with no room between them, the second a part of the first's length
+    let best = |strokes: String, width: usize, height: usize| {
+        let text = format!("width = 16\nheight = 16\nrest = [2, 0, 14, 9]\n---\n{strokes}\n");
+        let shape = parse("t", &text).unwrap().0;
+        let best = render(&shape, width, height, wide, Neighbor::None, &Weights::default(), 1).remove(0);
+        assert_eq!(best.invisible, 0, "{}", best.bitmap.text());
+        best
+    };
+    let thin = TERMS.iter().position(|t| *t == "thin").expect("a known term");
+    for (end, too_far) in [(7, false), (9, true)] {
+        // a horizontal stroke is one pixel high already, so there is nothing else to do
+        let bars = best(format!("path d=\"M0 0 H16\"\npath d=\"M0 16 H{end}\""), 10, 2);
+        assert_eq!(bars.terms[LAST_RESORT] >= UNREADABLE, too_far, "bars sharing {end}/16:\n{}", bars.bitmap.text());
+        // uprights can be thinned to open a blank between them, which beats reading as one
+        let uprights = best(format!("path d=\"M0 0 V16\"\npath d=\"M16 0 V{end}\""), 4, 10);
+        assert_eq!(uprights.terms[thin] > 0.0, too_far, "uprights sharing {end}/16:\n{}", uprights.bitmap.text());
     }
 }
