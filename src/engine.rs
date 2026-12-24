@@ -528,7 +528,10 @@ fn forks(sk: &Skeleton) -> Vec<(Vertex, Vertex)> {
 /// All distinct bitmaps for `shape` in a `width`x`height` box, best first, at most `keep`.
 /// An empty result means a stroke does not fit the box at all.
 pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Neighbor, weights: &Weights, keep: usize) -> Vec<Candidate> {
-    let mut found = render_with(shape, width, height, pen, neighbor, weights, keep);
+    // a pen of one pixel has no room to keep every stroke: there an unseen one is only counted,
+    // since buying it back makes syllables look alike
+    let every_stroke = thick(pen);
+    let mut found = render_with(shape, width, height, pen, every_stroke, neighbor, weights, keep);
     let upright = shape.strokes.iter().any(|s| match s {
         Stroke::Segment(a, b) => a.0 == b.0,
         Stroke::Ellipse(..) => true,
@@ -544,7 +547,7 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
     }
     for (thin, penalty, note) in lighter {
         // the whole part is thinned: its last resort penalty is replaced, not added to
-        for mut c in render_with(shape, width, height, thin, neighbor, weights, keep) {
+        for mut c in render_with(shape, width, height, thin, every_stroke, neighbor, weights, keep) {
             let before = c.terms[LAST_RESORT];
             c.terms[THIN] += penalty;
             c.terms[LAST_RESORT] = last_resort(&c.terms, shape.strokes.len(), pen, c.abutting, c.invisible, weights);
@@ -565,7 +568,10 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
     found
 }
 
-fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Neighbor, weights: &Weights, keep: usize) -> Vec<Candidate> {
+/// `every_stroke` is the variant's demand, not this pen's: a thick variant's parts keep it when
+/// tried with a thinner pen.
+#[allow(clippy::too_many_arguments)]
+fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, every_stroke: bool, neighbor: Neighbor, weights: &Weights, keep: usize) -> Vec<Candidate> {
     let sk = skeleton(shape);
     if width < pen.tx || height < pen.ty {
         return Vec::new();
@@ -923,8 +929,8 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                             ears.0 += 1;
                             ears.1 += usize::from(covered(y0));
                         }
-                        // the upright head of a slant shows with the slant
-                        if !heads[v.stroke] && ((y0..y1).all(covered) || y1 > y0 && (stub(top, y0) || stub(bottom, y1 - 1))) {
+                        // where every stroke must show, the upright head of a slant shows with the slant
+                        if !(every_stroke && heads[v.stroke]) && ((y0..y1).all(covered) || y1 > y0 && (stub(top, y0) || stub(bottom, y1 - 1))) {
                             terms[HIDDEN] += w.hidden;
                         }
                     }
@@ -976,7 +982,9 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                             owners.len()
                         })
                         .sum();
-                    terms[LOST] = w.drop * invisible.saturating_sub(dropped) as f64;
+                    if every_stroke {
+                        terms[LOST] = w.drop * invisible.saturating_sub(dropped) as f64;
+                    }
 
                     if thick(pen) {
                         let thinned = choice.iter().filter(|c| matches!(c, Line::Thin | Line::ThinInner)).count();

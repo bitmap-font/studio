@@ -126,7 +126,7 @@ fn one_tick_and_two_stay_apart_in_the_thick_variants() {
 fn no_more_syllables_lose_an_inside() {
     let checked = check_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/bitkodi"), &Default::default());
     let (_, fonts) = checked.result.unwrap_or_else(|| panic!("{:?}", checked.diags));
-    for (id, most) in [("8", 3231), ("8x2", 72), ("16", 0)] {
+    for (id, most) in [("8", 3135), ("8x2", 72), ("16", 0)] {
         let closed = audit(fonts.iter().find(|f| f.variant.id == id).expect("the variant")).closed;
         assert!(closed.len() <= most, "variant {id}: {} syllables, e.g. {:?}", closed.len(), &closed[..closed.len().min(10)]);
     }
@@ -138,5 +138,16 @@ fn no_vowel_of_the_bold_variant_is_within_a_dot_of_its_two_tick_form() {
     for (one, two) in [('ㅐ', 'ㅒ'), ('ㅔ', 'ㅖ')] {
         let near = alike("8x2", (one, two), 3, |(o, v, c)| (v == one).then_some((o, two, c)));
         assert!(near.is_empty(), "{one}/{two}: {} pairs, e.g. {:?}", near.len(), &near[..near.len().min(10)]);
+    }
+}
+
+/// Two syllables with one picture are worse than a stroke that cannot be seen: no trade may add any.
+#[test]
+fn no_more_syllables_look_alike() {
+    let checked = check_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/bitkodi"), &Default::default());
+    let (_, fonts) = checked.result.unwrap_or_else(|| panic!("{:?}", checked.diags));
+    for (id, most) in [("8", 1188), ("8x2", 0), ("16", 0)] {
+        let same = audit(fonts.iter().find(|f| f.variant.id == id).expect("the variant")).identical;
+        assert!(same.len() <= most, "variant {id}: {} syllables, e.g. {:?}", same.len(), &same[..same.len().min(10)]);
     }
 }

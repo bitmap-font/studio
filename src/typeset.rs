@@ -288,7 +288,9 @@ impl<'a> Pieces<'a> {
                 // one upright or slant drawn for both halves shows both of them
                 let shared = |i: usize, j: usize| (i < a.strokes.len()) != (j < a.strokes.len()) && ways[i] == ways[j] && ways[i].is_some();
                 let unseen = engine::invisible(&strokes, &bitmap, &carried, shared).saturating_sub(a.invisible + b.invisible);
-                terms[LOST] += weights.drop * unseen as f64;
+                if engine::thick(pen) {
+                    terms[LOST] += weights.drop * unseen as f64;
+                }
                 let shift = |list: &[(usize, usize)]| list.iter().map(|p| (p.0 + start, p.1)).collect::<Vec<_>>();
                 if engine::thick(pen) {
                     // the halves already paid for themselves; drawing them together may still be unreadable
