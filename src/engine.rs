@@ -1,6 +1,6 @@
 //! Degrades one stroke source into a pixel box: enumerate line placements, score them, keep the best.
 
-use crate::source::{Shape, Stroke};
+use crate::source::{Point, Shape, Stroke};
 
 /// Small bitmap, at most 32 pixels wide. Bit `x` of `rows[y]` is pixel (x, y).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -119,7 +119,7 @@ impl Default for Weights {
     }
 }
 
-pub const TERMS: [&str; 15] = [
+pub const TERMS: [&str; 16] = [
     "proportion",
     "squeeze",
     "straddle",
@@ -134,6 +134,7 @@ pub const TERMS: [&str; 15] = [
     "distinct",
     "share",
     "fused",
+    "lost",
     "last_resort",
 ];
 const PROPORTION: usize = 0;
@@ -150,30 +151,33 @@ pub const COUNTER: usize = 10;
 pub const DISTINCT: usize = 11;
 pub const SHARE: usize = 12;
 const FUSED: usize = 13;
-pub const LAST_RESORT: usize = 14;
+pub const LOST: usize = 14;
+pub const LAST_RESORT: usize = 15;
 /// A thick pen is drawn thinner only when nothing drawn at full thickness can be read, so a thinned
 /// picture costs more than any sum of the other penalties,
 const THINNED: f64 = 100.0;
-/// a stroke left out costs more than one thinned,
-const DROPPED: f64 = 600.0;
 /// and a picture that cannot be read (an inside or a stroke gone, the same pixels as another
 /// jamo, and, where the pen keeps a smallest gap, strokes run together) costs more than thinning.
 pub const UNREADABLE: f64 = 1000.0;
 /// Past that, what is lost weighs this many times over: a part crushed flat must not look as good
 /// to a frame as one with a single pair of strokes run together.
 const SEVERITY: f64 = 30.0;
+/// Each stroke of the source that cannot be seen, left out or painted over, costs more than a
+/// picture that is merely hard to read.
+const INVISIBLE: f64 = 3000.0;
 
 /// Whether the variant has strokes that could be thinned at all.
 pub fn thick(pen: Pen) -> bool {
     pen.tx > 1 || pen.ty > 1
 }
 
-/// The last resort penalty of a candidate with these terms and this many thinned strokes.
+/// The last resort penalty of a candidate with these terms and this many thinned and invisible
+/// strokes.
 /// Strokes of one part running together (`merge`, `fused`) make it unreadable if the pen keeps
 /// a smallest gap. Where no gap is allowed, contact is an ordinary penalty, except `abutting`:
 /// parallel strokes drawn over each other, or side by side so far that they read as one stroke of
 /// double thickness.
-pub fn last_resort(terms: &[f64; TERMS.len()], thinned: usize, pen: Pen, abutting: usize, weights: &Weights) -> f64 {
+pub fn last_resort(terms: &[f64; TERMS.len()], thinned: usize, pen: Pen, abutting: usize, invisible: usize, weights: &Weights) -> f64 {
     let contact = if pen.min_gap > 0 {
         terms[MERGE] + terms[FUSED]
     } else {
@@ -181,7 +185,47 @@ pub fn last_resort(terms: &[f64; TERMS.len()], thinned: usize, pen: Pen, abuttin
     };
     let lost = contact + [HIDDEN, BROKEN, COUNTER].iter().map(|&t| terms[t]).sum::<f64>();
     let unreadable = if lost > 0.0 { UNREADABLE + SEVERITY * lost } else { 0.0 };
-    THINNED * thinned as f64 + DROPPED * f64::from(u8::from(terms[DROP] > 0.0)) + unreadable
+    THINNED * thinned as f64 + INVISIBLE * invisible as f64 + unreadable
+}
+
+/// For each stroke, whether it needs no pixel of its own because it shows with its neighbours:
+/// it only joins two others, both its ends being ends of other strokes (the short uprights of ㄹ),
+/// or it is the upright head running into a slant, one stroke of the letter with it (ㅅ, ㅈ, ㅊ).
+pub fn carried(strokes: &[Stroke]) -> Vec<bool> {
+    let others = |i: usize| {
+        strokes.iter().enumerate().filter(move |&(j, _)| j != i).filter_map(|(_, o)| match *o {
+            Stroke::Segment(a, b) => Some((a, b)),
+            Stroke::Ellipse(..) => None,
+        })
+    };
+    strokes
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let Stroke::Segment(a, b) = *s else { return false };
+            let joins = [a, b].iter().all(|&p| others(i).any(|(c, d)| c == p || d == p));
+            let foot = if a.1 > b.1 { a } else { b };
+            let slant_below = |(c, d): (Point, Point)| c.0 != d.0 && c.1 != d.1 && (c == foot && d.1 > foot.1 || d == foot && c.1 > foot.1);
+            joins || a.0 == b.0 && others(i).any(slant_below)
+        })
+        .collect()
+}
+
+/// How many strokes cannot be seen in `picture`. A stroke shows by a pixel no other stroke painted;
+/// a `carried` one (see [`carried`]) shows by any pixel. `shared` names the pairs where one painted stroke stands for both.
+pub fn invisible(strokes: &[Bitmap], picture: &Bitmap, carried: &[bool], shared: impl Fn(usize, usize) -> bool) -> usize {
+    (0..strokes.len())
+        .filter(|&i| {
+            !(0..picture.height()).any(|y| {
+                let others = if carried[i] {
+                    0
+                } else {
+                    (0..strokes.len()).filter(|&j| j != i && !shared(i, j)).fold(0, |a, j| a | strokes[j].rows[y])
+                };
+                strokes[i].rows[y] & !others & picture.rows[y] != 0
+            })
+        })
+        .count()
 }
 
 #[derive(Debug, Clone)]
@@ -190,8 +234,12 @@ pub struct Candidate {
     /// penalty per entry of [`TERMS`]
     pub terms: [f64; TERMS.len()],
     pub cost: f64,
+    /// the pixels of `bitmap` each source stroke painted, in the order of the source
+    pub strokes: Vec<Bitmap>,
     /// pairs of parallel strokes drawn over each other or read as one thick stroke (`side_by_side`)
     pub abutting: usize,
+    /// source strokes without a pixel of their own, see [`invisible`]
+    pub invisible: usize,
     /// human readable description of the line placement
     pub how: String,
     /// pixels at the top-left and bottom-left corners, for the paint style
@@ -213,6 +261,8 @@ struct Seg {
     a: (usize, usize),
     b: (usize, usize),
     ellipse: Option<usize>,
+    /// which source stroke this belongs to
+    stroke: usize,
 }
 
 /// A point as indexes into the distinct x and y coordinates.
@@ -253,11 +303,17 @@ fn skeleton(shape: &Shape) -> Skeleton {
                 a: id(a),
                 b: id(b),
                 ellipse: None,
+                stroke: i,
             }),
             Stroke::Ellipse(a, b) => {
                 let ((x0, y0), (x1, y1)) = (id(a), id(b));
                 for (p, q) in [((x0, y0), (x1, y0)), ((x0, y1), (x1, y1)), ((x0, y0), (x0, y1)), ((x1, y0), (x1, y1))] {
-                    segs.push(Seg { a: p, b: q, ellipse: Some(i) });
+                    segs.push(Seg {
+                        a: p,
+                        b: q,
+                        ellipse: Some(i),
+                        stroke: i,
+                    });
                 }
             }
         }
@@ -476,7 +532,7 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
         for mut c in render_with(shape, width, height, thin, neighbor, weights, keep) {
             let before = c.terms[LAST_RESORT];
             c.terms[THIN] += penalty;
-            c.terms[LAST_RESORT] = last_resort(&c.terms, shape.strokes.len(), pen, c.abutting, weights);
+            c.terms[LAST_RESORT] = last_resort(&c.terms, shape.strokes.len(), pen, c.abutting, c.invisible, weights);
             c.cost += penalty + c.terms[LAST_RESORT] - before;
             c.how.push_str(note);
             match found.iter().position(|f| f.bitmap == c.bitmap) {
@@ -504,6 +560,7 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
     let sources = source_components(&sk);
     let enclosed = source_holes(&sk);
     let forks = forks(&sk);
+    let carried = carried(&shape.strokes);
 
     let horizontal: Vec<&Seg> = sk.segs.iter().filter(|s| s.a.1 == s.b.1).collect();
     let vertical: Vec<&Seg> = sk.segs.iter().filter(|s| s.a.0 == s.b.0).collect();
@@ -592,6 +649,7 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
     }
 
     let mut found: Vec<(Candidate, Vec<usize>)> = Vec::new();
+    let mut strokes = vec![Bitmap::new(width, height); shape.strokes.len()];
     let ys = placements(&sk.v, my);
     for (xprop, xsqueeze, xmerge, x, xabutting) in &xs {
         for y in &ys {
@@ -695,7 +753,7 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                         }
                     }
 
-                    let mut bitmap = Bitmap::new(width, height);
+                    strokes.iter_mut().for_each(|m| m.rows.fill(0));
                     let mut bars = Bitmap::new(width, height);
                     // bars of strokes that are not part of a ring: rounding a ring leaves them whole
                     let mut straight = Bitmap::new(width, height);
@@ -752,10 +810,10 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                             if kind(l.1) == Line::Straddle {
                                 let n = x1 - x0;
                                 let (low, high) = (row(l).0, row(r).0);
-                                stamp(&mut bitmap, x0 as isize, low as isize, n / 2 + 1, 1);
-                                stamp(&mut bitmap, (x1 - n / 2) as isize, high as isize, n / 2, 1);
+                                stamp(&mut strokes[s.stroke], x0 as isize, low as isize, n / 2 + 1, 1);
+                                stamp(&mut strokes[s.stroke], (x1 - n / 2) as isize, high as isize, n / 2, 1);
                             } else {
-                                stamp(&mut bitmap, x0 as isize, ry as isize, x1 - x0, t);
+                                stamp(&mut strokes[s.stroke], x0 as isize, ry as isize, x1 - x0, t);
                                 stamp(&mut bars, x0 as isize, ry as isize, x1 - x0, t);
                                 if s.ellipse.is_none() {
                                     stamp(&mut straight, x0 as isize, ry as isize, x1 - x0, t);
@@ -764,13 +822,18 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                         } else if s.a.0 == s.b.0 {
                             let (top, bottom) = if s.a.1 < s.b.1 { (s.a, s.b) } else { (s.b, s.a) };
                             let (y0, y1) = (at(top).0, at(bottom).0 + at(bottom).1);
-                            stamp(&mut bitmap, x[top.0] as isize, y0 as isize, pen.tx, y1.saturating_sub(y0).max(1));
+                            stamp(&mut strokes[s.stroke], x[top.0] as isize, y0 as isize, pen.tx, y1.saturating_sub(y0).max(1));
                         } else {
                             let (from, to) = ((x[s.a.0] as isize, at(s.a).0 as isize), (x[s.b.0] as isize, at(s.b).0 as isize));
                             for (px, py) in line_pixels(from, to) {
-                                stamp(&mut bitmap, px, py, pen.tx, pen.ty);
+                                stamp(&mut strokes[s.stroke], px, py, pen.tx, pen.ty);
                             }
                         }
+                    }
+
+                    let mut bitmap = Bitmap::new(width, height);
+                    for mask in &strokes {
+                        bitmap.blit(mask, 0, 0);
                     }
 
                     // ellipses lose their corners once there is an inside to keep
@@ -820,6 +883,11 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                                 }
                             }
                         }
+                    }
+
+                    // rounding took pixels from the rings
+                    for mask in &mut strokes {
+                        mask.rows.iter_mut().zip(&bitmap.rows).for_each(|(m, b)| *m &= b);
                     }
 
                     // (ears of the source, ears painted over)
@@ -879,9 +947,23 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                     let lost = enclosed.saturating_sub(holes(&bitmap)) + closed + usize::from(shut);
                     terms[COUNTER] = w.counter * lost as f64;
 
+                    let invisible = invisible(&strokes, &bitmap, &carried, |_, _| false);
+                    // a line left out on purpose has already paid as a drop
+                    let dropped: usize = choice
+                        .iter()
+                        .zip(&lines)
+                        .filter(|(c, _)| **c == Line::Drop)
+                        .map(|(_, &l)| {
+                            let mut owners: Vec<usize> = horizontal.iter().filter(|s| s.a.1 == l).map(|s| s.stroke).collect();
+                            owners.dedup();
+                            owners.len()
+                        })
+                        .sum();
+                    terms[LOST] = w.drop * invisible.saturating_sub(dropped) as f64;
+
                     if thick(pen) {
                         let thinned = choice.iter().filter(|c| matches!(c, Line::Thin | Line::ThinInner)).count();
-                        terms[LAST_RESORT] = last_resort(&terms, thinned, pen, abutting, w);
+                        terms[LAST_RESORT] = last_resort(&terms, thinned, pen, abutting, invisible, w);
                     }
                     let cost = terms.iter().sum::<f64>();
                     let worst = found.len() >= keep && cost >= found.last().map_or(f64::MAX, |f| f.0.cost);
@@ -901,6 +983,8 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                                 bitmap,
                                 terms,
                                 cost,
+                                strokes: strokes.clone(),
+                                invisible,
                                 abutting,
                                 how,
                                 top_left,

@@ -15,7 +15,7 @@ pub struct Audit {
     /// together: any contact where the pen keeps a smallest gap (`min_gap` > 0), otherwise only
     /// parallel strokes that read as one. Judged only where the pen is thick enough to be thinned
     pub unreadable: Vec<char>,
-    /// some stroke left out
+    /// some stroke of a source that cannot be seen, left out or painted over
     pub dropped: Vec<char>,
     /// some bar drawn as two halves on neighbouring rows
     pub straddled: Vec<char>,
@@ -49,7 +49,7 @@ fn closer(glyph: &Glyph, gap: usize) -> bool {
 
 pub fn audit(font: &Font) -> Audit {
     let term = |name: &str| TERMS.iter().position(|t| *t == name).expect("a known term");
-    let (thin, drop, straddle) = (term("thin"), term("drop"), term("straddle"));
+    let (thin, straddle) = (term("thin"), term("straddle"));
     let mut out = Audit::default();
     for g in &font.glyphs {
         // a hand drawn syllable has no parts to judge
@@ -63,7 +63,7 @@ pub fn audit(font: &Font) -> Audit {
             (&mut out.touching, closer(g, 1)),
             (&mut out.thinned, has(thin)),
             (&mut out.unreadable, unreadable),
-            (&mut out.dropped, has(drop)),
+            (&mut out.dropped, g.parts.iter().any(|(_, p)| p.replaced.is_none() && p.candidates[0].invisible > 0)),
             (&mut out.straddled, has(straddle)),
         ] {
             if yes {

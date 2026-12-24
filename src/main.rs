@@ -68,7 +68,7 @@ fn run(args: &Args) -> Result<bool, String> {
         for font in &fonts {
             let a = audit(font);
             println!(
-                "{}: {} syllables with a thinned stroke, {} with a dropped stroke, {} identical to another",
+                "{}: {} syllables with a thinned stroke, {} with a stroke not shown, {} identical to another",
                 font.variant.id,
                 a.thinned.len(),
                 a.dropped.len(),

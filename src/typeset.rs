@@ -8,10 +8,10 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, COUNTER, DISTINCT, LAST_RESORT, SHARE, TERMS};
+use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, COUNTER, DISTINCT, LAST_RESORT, LOST, SHARE, TERMS};
 use crate::overrides::Target;
 use crate::project::{Jamo, Project, Variant, CODAS, ONSETS, VOWELS};
-use crate::source::{Diag, Edge, Side};
+use crate::source::{Diag, Edge, Side, Stroke};
 
 const KEEP: usize = 6;
 /// frame penalty per row of height difference between onset and coda
@@ -189,7 +189,8 @@ impl<'a> Pieces<'a> {
                 };
                 c.terms[DISTINCT] = penalty;
                 c.cost += penalty;
-                if penalty == weight && engine::thick(self.variant.pen) && c.terms[LAST_RESORT] < engine::UNREADABLE {
+                // also on top of an unreadable candidate, or crushed jamo collide for free
+                if penalty == weight && engine::thick(self.variant.pen) {
                     c.terms[LAST_RESORT] += engine::UNREADABLE;
                     c.cost += engine::UNREADABLE;
                 }
@@ -213,6 +214,20 @@ impl<'a> Pieces<'a> {
         let facing = (source(self.project, parts.0, form).shape.edge(true), source(self.project, parts.1, form).shape.edge(false));
         let shareable = matches!(facing, (Edge::Upright, Edge::Upright) | (Edge::Slant, Edge::Slant));
         let lowest = if shareable { -(pen.tx as isize) } else { 0 };
+        // whether each stroke of the two halves is upright, and `None` for those never shared
+        let ways: Vec<Option<bool>> = [parts.0, parts.1]
+            .iter()
+            .flat_map(|&p| &source(self.project, p, form).shape.strokes)
+            .map(|s| match *s {
+                Stroke::Segment(a, b) if a.0 == b.0 => Some(true),
+                Stroke::Segment(a, b) if a.1 != b.1 => Some(false),
+                _ => None,
+            })
+            .collect();
+        let carried: Vec<bool> = [parts.0, parts.1]
+            .iter()
+            .flat_map(|&p| engine::carried(&source(self.project, p, form).shape.strokes))
+            .collect();
         for left in pen.tx..w {
             for spacing in lowest..=pen.gap as isize {
                 let Some(right) = w.checked_add_signed(-spacing).and_then(|r| r.checked_sub(left)).filter(|r| *r >= pen.tx) else {
@@ -248,6 +263,18 @@ impl<'a> Pieces<'a> {
                     let filled = (engine::holes(&a.bitmap) + engine::holes(&b.bitmap)).saturating_sub(engine::holes(&bitmap));
                     terms[COUNTER] += weights.counter * filled as f64;
                 }
+                let strokes: Vec<Bitmap> = (a.strokes.iter().map(|m| (m, 0)))
+                    .chain(b.strokes.iter().map(|m| (m, start)))
+                    .map(|(m, at)| {
+                        let mut wide = Bitmap::new(w, h);
+                        wide.blit(m, at, 0);
+                        wide
+                    })
+                    .collect();
+                // one upright or slant drawn for both halves shows both of them
+                let shared = |i: usize, j: usize| (i < a.strokes.len()) != (j < a.strokes.len()) && ways[i] == ways[j] && ways[i].is_some();
+                let unseen = engine::invisible(&strokes, &bitmap, &carried, shared).saturating_sub(a.invisible + b.invisible);
+                terms[LOST] += weights.drop * unseen as f64;
                 let shift = |list: &[(usize, usize)]| list.iter().map(|p| (p.0 + start, p.1)).collect::<Vec<_>>();
                 if engine::thick(pen) {
                     // the halves already paid for themselves; drawing them together may still be unreadable
@@ -256,12 +283,14 @@ impl<'a> Pieces<'a> {
                     for i in 0..TERMS.len() {
                         joined[i] = terms[i] - a.terms[i] - b.terms[i];
                     }
-                    terms[LAST_RESORT] = halves + engine::last_resort(&joined, 0, pen, abutting, &weights);
+                    terms[LAST_RESORT] = halves + engine::last_resort(&joined, 0, pen, abutting, unseen, &weights);
                 }
                 out.push(Candidate {
                     bitmap,
                     terms,
                     cost: terms.iter().sum(),
+                    strokes,
+                    invisible: a.invisible + b.invisible + unseen,
                     abutting: a.abutting + b.abutting + abutting,
                     how: format!("{}({left}) {} {spacing:+} {}({right}) {}", parts.0, a.how, parts.1, b.how),
                     top_left: [a.top_left.clone(), shift(&b.top_left)].concat(),
