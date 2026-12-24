@@ -71,8 +71,11 @@ A가 어느 쪽에 놓이는지는 연산자가 아니라 A의 `rest`가 정한�
 
 - 비율, 대칭, 간격 줄임 < 걸치기 < 얇게 < 버리기, 겹침, 끊김
 - 사라지거나 묻히는 획, 뭉친 네모
-- 구별: 같은 자리·같은 상자의 다른 자모와 같은 그림이면 감점
-- 버리기·얇게는 이웃 부품 쪽 획만(초성은 맨 아래, 받침은 맨 위)
+- 속 잃음: 원본의 닫힌 속(ㅁㅂㅇㅍㅎ), 갈라지는 두 사선 사이, ㅂ의 귀가 없어지면 크게 감점
+- 구별: 같은 자리·같은 상자의 다른 자모와 같은 그림이면 감점(속 잃음보다 크다)
+- 버리기는 이웃 부품 쪽 가로획만(초성은 맨 아래, 받침은 맨 위). 1px로 얇게 그리기는 모든 획에 되고,
+  이웃 쪽이 아닌 가로획과 세로획은 더 비싸다
+- 겹자음은 마주 보는 쪽이 둘 다 세로획이거나 둘 다 사선이면 겹쳐 쓰는 배치도 후보다
 
 ## override
 
@@ -105,7 +108,8 @@ A가 어느 쪽에 놓이는지는 연산자가 아니라 A의 `rest`가 정한�
 ```sh
 cargo test --release                      # review의 HTTP 테스트는 localhost 바인딩이 필요하다
 cargo run --release --example score       # 정답지 채점(override 끔), 자음 하나 빼기, 이야기체 대조
-cargo run --release --example show -- 를각  # 세 갈래 텍스트 그림. --lowest: 점수 낮은 10자
+cargo run --release --example show -- 를각  # 세 갈래 텍스트 그림. --lowest: 점수 낮은 10자, --why: 조각별 후보
+cargo run --release --example counters    # 속이 막힌 음절 전수 세기(점수 코드와 무관)
 ```
 
 정답지와 채점 기준은 [`testdata/ref/README.md`](testdata/ref/README.md).
