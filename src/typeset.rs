@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, COUNTER, DISTINCT, SHARE, TERMS};
+use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, COUNTER, DISTINCT, DROP, LAST_RESORT, SHARE, TERMS, THIN};
 use crate::overrides::Target;
 use crate::project::{Jamo, Project, Variant, CODAS, ONSETS, VOWELS};
 use crate::source::{Diag, Edge, Side};
@@ -17,7 +17,7 @@ const KEEP: usize = 6;
 /// frame penalty per row of height difference between onset and coda
 const BALANCE: f64 = 1.5;
 /// cost of a part that has no room for its strokes
-const UNFIT: f64 = 100.0;
+const UNFIT: f64 = 100_000.0;
 
 /// source hash, box width, box height, pen, neighbour
 type RenderKey = (u64, usize, usize, Pen, Neighbor);
@@ -98,6 +98,16 @@ impl Piece {
     fn cost(&self) -> f64 {
         self.candidates.first().map_or(UNFIT, |c| c.cost)
     }
+    /// How far the best candidate leaves what the variant promises.
+    fn departure(&self) -> Departure {
+        match self.candidates.first() {
+            None => Departure::Unreadable,
+            Some(c) if c.terms[LAST_RESORT] >= engine::UNREADABLE => Departure::Unreadable,
+            Some(c) if c.terms[DROP] > 0.0 => Departure::Dropped,
+            Some(c) if c.terms[THIN] > 0.0 => Departure::Thinned,
+            Some(_) => Departure::None,
+        }
+    }
     pub fn bitmap(&self) -> Option<&Bitmap> {
         self.replaced.as_ref().map(|r| &r.0).or_else(|| self.candidates.first().map(|c| &c.bitmap))
     }
@@ -116,6 +126,19 @@ fn source(project: &Project, jamo: char, form: Form) -> &Jamo {
     side.unwrap_or_else(|| &project.jamo[&jamo.to_string()])
 }
 
+/// Worst last; a syllable departs as far as its worst part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Departure {
+    None,
+    Thinned,
+    Dropped,
+    Unreadable,
+}
+
+/// How many of the 19 syllables of a frame are unreadable, lack a stroke or worse, and are
+/// thinned or worse. Frames are compared by this before their penalties.
+type Departures = [usize; 3];
+
 pub struct Pieces<'a> {
     project: &'a Project,
     variant: &'a Variant,
@@ -123,6 +146,7 @@ pub struct Pieces<'a> {
     made: HashMap<(char, Form, usize, usize), Arc<Piece>>,
     /// penalty of all 19 onsets in one box
     onset_sums: HashMap<(Form, usize, usize), f64>,
+    onset_departures: HashMap<(Form, usize, usize), [Departure; ONSETS.len()]>,
 }
 
 impl<'a> Pieces<'a> {
@@ -133,6 +157,7 @@ impl<'a> Pieces<'a> {
             cache,
             made: HashMap::new(),
             onset_sums: HashMap::new(),
+            onset_departures: HashMap::new(),
         }
     }
 
@@ -181,6 +206,10 @@ impl<'a> Pieces<'a> {
                 };
                 c.terms[DISTINCT] = penalty;
                 c.cost += penalty;
+                if penalty == weight && engine::thick(self.variant.pen) && c.terms[LAST_RESORT] < engine::UNREADABLE {
+                    c.terms[LAST_RESORT] += engine::UNREADABLE;
+                    c.cost += engine::UNREADABLE;
+                }
             }
             list.sort_by(|a, b| a.cost.total_cmp(&b.cost));
             if let Some(best) = list.first() {
@@ -235,6 +264,15 @@ impl<'a> Pieces<'a> {
                     terms[COUNTER] += weights.counter * filled as f64;
                 }
                 let shift = |list: &[(usize, usize)]| list.iter().map(|p| (p.0 + start, p.1)).collect::<Vec<_>>();
+                if engine::thick(pen) {
+                    // the halves already paid for themselves; drawing them together may still be unreadable
+                    let halves = a.terms[LAST_RESORT] + b.terms[LAST_RESORT];
+                    let mut joined = [0.0; TERMS.len()];
+                    for i in 0..TERMS.len() {
+                        joined[i] = terms[i] - a.terms[i] - b.terms[i];
+                    }
+                    terms[LAST_RESORT] = halves + engine::last_resort(&joined, 0);
+                }
                 out.push(Candidate {
                     bitmap,
                     terms,
@@ -257,6 +295,15 @@ impl<'a> Pieces<'a> {
         let sum = ONSETS.iter().map(|&o| self.get(o, form, w, h).cost()).sum();
         self.onset_sums.insert((form, w, h), sum);
         sum
+    }
+
+    fn onset_departures(&mut self, form: Form, w: usize, h: usize) -> [Departure; ONSETS.len()] {
+        if let Some(&found) = self.onset_departures.get(&(form, w, h)) {
+            return found;
+        }
+        let found = ONSETS.map(|o| self.get(o, form, w, h).departure());
+        self.onset_departures.insert((form, w, h), found);
+        found
     }
 
     pub fn get(&mut self, jamo: char, form: Form, w: usize, h: usize) -> Arc<Piece> {
@@ -461,7 +508,12 @@ fn frame_penalty(project: &Project, weights: Weights, variant: &Variant, stages:
         let squeeze = 1.5 * weights.squeeze * (pen.gap - g.min(pen.gap)) as f64;
         // jamo standing side by side must not touch, whatever a crowded part may do inside
         let least = if matches!(side, Side::Left | Side::Right) { pen.min_gap.max(1) } else { pen.min_gap };
-        squeeze + weights.merge * least.saturating_sub(g) as f64
+        let joined = if engine::thick(pen) && matches!(side, Side::Left | Side::Right) && g == 0 {
+            engine::UNREADABLE
+        } else {
+            0.0
+        };
+        squeeze + weights.merge * least.saturating_sub(g) as f64 + joined
     };
     stages
         .into_iter()
@@ -488,13 +540,14 @@ fn choose_frame(pieces: &mut Pieces, stages: [Option<char>; 3]) -> Option<FrameC
             let (of, min) = extent(variant, project.side(jamo));
             let want = (wanted(project, jamo) * of as f64).round() as usize;
             let spread = if i == 0 { 2 * big } else { big + 1 };
+            let spread = if engine::thick(pen) { of } else { spread };
             let sizes = want.saturating_sub(spread).max(min)..=(want + spread).min(of);
             sizes.flat_map(|size| (pen.min_gap..=pen.gap).rev().map(move |gap| (size, gap))).collect()
         })
         .collect();
     let form = onset_form(project, stages);
 
-    let mut all: Vec<(Frame, f64, f64)> = Vec::new();
+    let mut all: Vec<(Frame, f64, f64, Departures)> = Vec::new();
     for &first in &options[0] {
         for &second in &options[1] {
             for &third in &options[2] {
@@ -506,19 +559,29 @@ fn choose_frame(pieces: &mut Pieces, stages: [Option<char>; 3]) -> Option<FrameC
                     penalty += BALANCE * onset.h.abs_diff(frame[0].0) as f64;
                 }
                 let mut shared = penalty;
+                let mut worst = Departure::None;
                 for (i, (jamo, b)) in stages.into_iter().zip(placed).enumerate() {
                     if let (Some(j), Some(b)) = (jamo, b) {
-                        shared += pieces.get(j, if i == 0 { Form::Coda } else { Form::Vowel }, b.w, b.h).cost();
+                        let piece = pieces.get(j, if i == 0 { Form::Coda } else { Form::Vowel }, b.w, b.h);
+                        shared += piece.cost();
+                        worst = worst.max(piece.departure());
                     }
                 }
                 let onsets = pieces.onset_sum(form, onset.w, onset.h);
-                all.push((frame, penalty, onsets + ONSETS.len() as f64 * shared));
+                let departures = match engine::thick(pen) {
+                    true => {
+                        let each = pieces.onset_departures(form, onset.w, onset.h).map(|d| d.max(worst));
+                        [Departure::Unreadable, Departure::Thinned, Departure::Dropped].map(|at| each.iter().filter(|d| **d >= at).count())
+                    }
+                    false => [0; 3],
+                };
+                all.push((frame, penalty, onsets + ONSETS.len() as f64 * shared, departures));
             }
         }
     }
     // ties keep the enumeration order: wider gaps before narrower, smaller parts before larger
     all.sort_by(|a, b| a.2.total_cmp(&b.2));
-    let (frame, penalty, total) = *all.first()?;
+    let (frame, penalty, total, _) = *all.first()?;
     Some(FrameChoice {
         frame,
         penalty,
@@ -635,4 +698,64 @@ pub fn typeset(project: &Project, cache: &Cache) -> Result<Vec<Font>, Diag> {
         let running: Vec<_> = project.variants.iter().map(|v| scope.spawn(move || typeset_variant(project, v, cache))).collect();
         running.into_iter().map(|t| t.join().expect("typesetting thread panicked")).collect()
     })
+}
+
+/// Syllables that some frame, of any size and any allowed gap, draws with every stroke at full
+/// thickness and every part readable. A thinned syllable outside this set cannot be helped.
+pub fn full_strokes_fit(project: &Project, variant: &Variant, cache: &Cache) -> (HashSet<char>, usize) {
+    let mut pieces = Pieces::new(project, variant, cache);
+    let pen = variant.pen;
+    let thin = TERMS.iter().position(|t| *t == "thin").expect("a known term");
+    let full = |p: &Piece| p.candidates.first().is_some_and(|c| c.terms[thin] == 0.0 && c.terms[LAST_RESORT] == 0.0);
+    let mut onsets: HashMap<(Form, usize, usize), Vec<char>> = HashMap::new();
+    let mut fit = HashSet::new();
+    let mut shared = 0;
+    for vowel in VOWELS {
+        for coda in std::iter::once(None).chain(CODAS.into_iter().map(Some)) {
+            let stages = stages(project, vowel, coda);
+            let options = stages.map(|jamo| {
+                let Some(jamo) = jamo else { return vec![(0, 0)] };
+                let (of, min) = extent(variant, project.side(jamo));
+                (min..=of).flat_map(|size| (pen.min_gap..=pen.gap).map(move |gap| (size, gap))).collect()
+            });
+            let form = onset_form(project, stages);
+            let mut left: Vec<char> = ONSETS.to_vec();
+            let mut most = 0;
+            for &first in &options[0] {
+                for &second in &options[1] {
+                    for &third in &options[2] {
+                        if most == ONSETS.len() {
+                            continue;
+                        }
+                        let Some((placed, onset)) = boxes(project, variant, stages, [first, second, third]) else {
+                            continue;
+                        };
+                        let parts_full = stages.into_iter().zip(placed).enumerate().all(|(i, (jamo, b))| match (jamo, b) {
+                            (Some(j), Some(b)) => full(&pieces.get(j, if i == 0 { Form::Coda } else { Form::Vowel }, b.w, b.h)),
+                            _ => true,
+                        });
+                        if !parts_full {
+                            continue;
+                        }
+                        let here = onsets
+                            .entry((form, onset.w, onset.h))
+                            .or_insert_with(|| ONSETS.into_iter().filter(|&o| full(&pieces.get(o, form, onset.w, onset.h))).collect());
+                        most = most.max(here.len());
+                        left.retain(|&o| {
+                            let fits = here.contains(&o);
+                            if fits {
+                                let (l, v) = (ONSETS.iter().position(|&x| x == o), VOWELS.iter().position(|&x| x == vowel));
+                                let t = coda.map_or(0, |c| CODAS.iter().position(|&x| x == c).expect("a coda") + 1);
+                                let code = 0xAC00 + 588 * l.expect("an onset") + 28 * v.expect("a vowel") + t;
+                                fit.insert(char::from_u32(code as u32).expect("a syllable"));
+                            }
+                            !fits
+                        });
+                    }
+                }
+            }
+            shared += most;
+        }
+    }
+    (fit, shared)
 }

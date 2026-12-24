@@ -119,7 +119,7 @@ impl Default for Weights {
     }
 }
 
-pub const TERMS: [&str; 14] = [
+pub const TERMS: [&str; 15] = [
     "proportion",
     "squeeze",
     "straddle",
@@ -134,12 +134,13 @@ pub const TERMS: [&str; 14] = [
     "distinct",
     "share",
     "fused",
+    "last_resort",
 ];
 const PROPORTION: usize = 0;
 const SQUEEZE: usize = 1;
 const STRADDLE: usize = 2;
-const THIN: usize = 3;
-const DROP: usize = 4;
+pub const THIN: usize = 3;
+pub const DROP: usize = 4;
 const MERGE: usize = 5;
 const SHORTEN: usize = 6;
 const HIDDEN: usize = 7;
@@ -149,6 +150,30 @@ pub const COUNTER: usize = 10;
 pub const DISTINCT: usize = 11;
 pub const SHARE: usize = 12;
 const FUSED: usize = 13;
+pub const LAST_RESORT: usize = 14;
+/// A thick pen is drawn thinner only when nothing drawn at full thickness can be read, so a thinned
+/// picture costs more than any sum of the other penalties,
+const THINNED: f64 = 100.0;
+/// a stroke left out costs more than one thinned,
+const DROPPED: f64 = 600.0;
+/// and a picture that cannot be read (strokes run together, an inside or a stroke gone, the same
+/// pixels as another jamo) costs more than thinning.
+pub const UNREADABLE: f64 = 1000.0;
+/// Past that, what is lost weighs this many times over: a part crushed flat must not look as good
+/// to a frame as one with a single pair of strokes run together.
+const SEVERITY: f64 = 30.0;
+
+/// Whether the variant has strokes that could be thinned at all.
+pub fn thick(pen: Pen) -> bool {
+    pen.tx > 1 || pen.ty > 1
+}
+
+/// The last resort penalty of a candidate with these terms and this many thinned strokes.
+pub fn last_resort(terms: &[f64; TERMS.len()], thinned: usize) -> f64 {
+    let lost: f64 = [MERGE, HIDDEN, BROKEN, COUNTER, FUSED].iter().map(|&t| terms[t]).sum();
+    let unreadable = if lost > 0.0 { UNREADABLE + SEVERITY * lost } else { 0.0 };
+    THINNED * thinned as f64 + DROPPED * f64::from(u8::from(terms[DROP] > 0.0)) + unreadable
+}
 
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -429,9 +454,12 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
         lighter.push((Pen { ty: 1, ..pen }, weights.thin_flat, " 가로 두께 전부 1px"));
     }
     for (thin, penalty, note) in lighter {
+        // the whole part is thinned: its last resort penalty is replaced, not added to
         for mut c in render_with(shape, width, height, thin, neighbor, weights, keep) {
+            let before = c.terms[LAST_RESORT];
             c.terms[THIN] += penalty;
-            c.cost += penalty;
+            c.terms[LAST_RESORT] = last_resort(&c.terms, shape.strokes.len());
+            c.cost += penalty + c.terms[LAST_RESORT] - before;
             c.how.push_str(note);
             match found.iter().position(|f| f.bitmap == c.bitmap) {
                 Some(i) if found[i].cost <= c.cost => {}
@@ -824,6 +852,10 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                     let lost = enclosed.saturating_sub(holes(&bitmap)) + closed + usize::from(shut);
                     terms[COUNTER] = w.counter * lost as f64;
 
+                    if thick(pen) {
+                        let thinned = choice.iter().filter(|c| matches!(c, Line::Thin | Line::ThinInner)).count();
+                        terms[LAST_RESORT] = last_resort(&terms, thinned);
+                    }
                     let cost = terms.iter().sum::<f64>();
                     let worst = found.len() >= keep && cost >= found.last().map_or(f64::MAX, |f| f.0.cost);
                     let existing = found.iter().position(|f| f.0.bitmap == bitmap);

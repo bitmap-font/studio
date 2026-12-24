@@ -5,11 +5,13 @@ use std::path::Path;
 
 use bitkodi::audit::audit;
 use bitkodi::check::check_dir;
+use bitkodi::typeset::{full_strokes_fit, Cache};
 
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let checked = check_dir(&root.join("fonts/bitkodi"), &Default::default());
-    let (_, fonts) = checked.result.unwrap_or_else(|| panic!("{:?}", checked.diags));
+    let cache = Cache::default();
+    let checked = check_dir(&root.join("fonts/bitkodi"), &cache);
+    let (project, fonts) = checked.result.unwrap_or_else(|| panic!("{:?}", checked.diags));
     let out = root.join("out");
     std::fs::create_dir_all(&out).unwrap();
     for font in &fonts {
@@ -20,6 +22,7 @@ fn main() {
             ("too_close", &a.too_close),
             ("touching", &a.touching),
             ("thinned", &a.thinned),
+            ("unreadable", &a.unreadable),
             ("dropped", &a.dropped),
             ("straddled", &a.straddled),
             ("identical", &a.identical),
@@ -28,5 +31,16 @@ fn main() {
             std::fs::write(out.join(format!("audit-{id}-{kind}.txt")), list.iter().collect::<String>()).unwrap();
         }
         println!();
+        if bitkodi::engine::thick(font.variant.pen) {
+            let (fit, shared) = full_strokes_fit(&project, &font.variant, &cache);
+            let (by_score, needed): (Vec<char>, Vec<char>) = a.thinned.iter().partition(|c| fit.contains(c));
+            println!("    thinned: {} cannot be drawn at full thickness, {} could be", needed.len(), by_score.len());
+            println!(
+                "    full thickness: {} syllables in some frame, at most {shared} with one frame per vowel and coda",
+                fit.len()
+            );
+            std::fs::write(out.join(format!("audit-{id}-thinned-needed.txt")), needed.iter().collect::<String>()).unwrap();
+            std::fs::write(out.join(format!("audit-{id}-thinned-by-score.txt")), by_score.iter().collect::<String>()).unwrap();
+        }
     }
 }

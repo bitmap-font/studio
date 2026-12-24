@@ -1,6 +1,6 @@
 //! Counts the syllables of a typeset variant that leave what the variant promises.
 
-use crate::engine::{Bitmap, TERMS};
+use crate::engine::{Bitmap, LAST_RESORT, TERMS, UNREADABLE};
 use crate::typeset::{Font, Glyph};
 
 #[derive(Debug, Default)]
@@ -11,6 +11,9 @@ pub struct Audit {
     pub touching: Vec<char>,
     /// some stroke drawn thinner than the pen
     pub thinned: Vec<char>,
+    /// some part with strokes run together, an inside or a stroke lost, or the picture of another
+    /// jamo; judged only where the pen is thick enough to be thinned
+    pub unreadable: Vec<char>,
     /// some stroke left out
     pub dropped: Vec<char>,
     /// some bar drawn as two halves on neighbouring rows
@@ -53,10 +56,12 @@ pub fn audit(font: &Font) -> Audit {
             continue;
         }
         let has = |at: usize| g.parts.iter().any(|(_, p)| p.replaced.is_none() && p.candidates[0].terms[at] > 0.0);
+        let unreadable = g.parts.iter().any(|(_, p)| p.replaced.is_none() && p.candidates[0].terms[LAST_RESORT] >= UNREADABLE);
         for (list, yes) in [
             (&mut out.too_close, closer(g, font.variant.pen.min_gap)),
             (&mut out.touching, closer(g, 1)),
             (&mut out.thinned, has(thin)),
+            (&mut out.unreadable, unreadable),
             (&mut out.dropped, has(drop)),
             (&mut out.straddled, has(straddle)),
         ] {
