@@ -82,8 +82,8 @@ fn the_coda_of_the_wide_reul_has_five_rows_and_a_straight_middle_bar() {
     assert!(ink[0] >= 9 && ink[2] >= 9 && ink[4] >= 9 && ink[1] == 2 && ink[3] == 2, "{drawn}");
 }
 
-/// Syllables of one variant that differ only in `from` against `to` and by at most eight pixels.
-fn alike(id: &str, from: (char, char), swap: impl Fn((char, char, Option<char>)) -> Option<(char, char, Option<char>)>) -> Vec<String> {
+/// Syllables of one variant that differ only in `from` against `to` and by at most `most` pixels.
+fn alike(id: &str, from: (char, char), most: u32, swap: impl Fn((char, char, Option<char>)) -> Option<(char, char, Option<char>)>) -> Vec<String> {
     let checked = check_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/bitkodi"), &Default::default());
     let (_, fonts) = checked.result.unwrap_or_else(|| panic!("{:?}", checked.diags));
     let font = fonts.iter().find(|f| f.variant.id == id).expect("the variant");
@@ -94,7 +94,7 @@ fn alike(id: &str, from: (char, char), swap: impl Fn((char, char, Option<char>))
         .filter_map(|g| {
             let other = by_parts[&swap(decompose(g.char))?];
             let apart: u32 = g.bitmap.rows.iter().zip(&other.bitmap.rows).map(|(a, b)| (a ^ b).count_ones()).sum();
-            (apart <= 8).then(|| format!("{}{}:{apart}", g.char, other.char))
+            (apart <= most).then(|| format!("{}{}:{apart}", g.char, other.char))
         })
         .collect();
     println!("{id} {from:?}: {} alike", pairs.len());
@@ -105,7 +105,7 @@ fn alike(id: &str, from: (char, char), swap: impl Fn((char, char, Option<char>))
 /// of its slant lies inside the bar, which hides nothing.
 #[test]
 fn the_bold_codas_siot_and_jieut_stay_apart() {
-    let near = alike("8x2", ('ㅅ', 'ㅈ'), |(o, v, c)| (c == Some('ㅅ')).then_some((o, v, Some('ㅈ'))));
+    let near = alike("8x2", ('ㅅ', 'ㅈ'), 8, |(o, v, c)| (c == Some('ㅅ')).then_some((o, v, Some('ㅈ'))));
     assert!(near.is_empty(), "{} pairs, e.g. {:?}", near.len(), &near[..near.len().min(10)]);
 }
 
@@ -115,7 +115,7 @@ fn the_bold_codas_siot_and_jieut_stay_apart() {
 #[test]
 fn one_tick_and_two_stay_apart_in_the_thick_variants() {
     for (id, one, two) in [("8x2", 'ㅏ', 'ㅑ'), ("8x2", 'ㅓ', 'ㅕ'), ("16", 'ㅏ', 'ㅑ')] {
-        let near = alike(id, (one, two), |(o, v, c)| (v == one).then_some((o, two, c)));
+        let near = alike(id, (one, two), 8, |(o, v, c)| (v == one).then_some((o, two, c)));
         assert!(near.is_empty(), "{id} {one}/{two}: {} pairs, e.g. {:?}", near.len(), &near[..near.len().min(10)]);
     }
 }
@@ -129,5 +129,14 @@ fn no_more_syllables_lose_an_inside() {
     for (id, most) in [("8", 3231), ("8x2", 72), ("16", 0)] {
         let closed = audit(fonts.iter().find(|f| f.variant.id == id).expect("the variant")).closed;
         assert!(closed.len() <= most, "variant {id}: {} syllables, e.g. {:?}", closed.len(), &closed[..closed.len().min(10)]);
+    }
+}
+
+/// Less than one dot of the pen apart is the same letter to the eye.
+#[test]
+fn no_vowel_of_the_bold_variant_is_within_a_dot_of_its_two_tick_form() {
+    for (one, two) in [('ㅐ', 'ㅒ'), ('ㅔ', 'ㅖ')] {
+        let near = alike("8x2", (one, two), 3, |(o, v, c)| (v == one).then_some((o, two, c)));
+        assert!(near.is_empty(), "{one}/{two}: {} pairs, e.g. {:?}", near.len(), &near[..near.len().min(10)]);
     }
 }

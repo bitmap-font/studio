@@ -201,9 +201,12 @@ impl<'a> Pieces<'a> {
                 c.terms[DISTINCT] = penalty + alike;
                 c.cost += penalty + alike;
                 // also on top of an unreadable candidate, or crushed jamo collide for free
-                if penalty == weight && engine::thick(self.variant.pen) {
-                    c.terms[LAST_RESORT] += engine::UNREADABLE;
-                    c.cost += engine::UNREADABLE;
+                // under a dot apart reads as the same letter too: dearer than thinning, yet not as
+                // dear as the very same picture
+                if penalty > 0.0 && engine::thick(self.variant.pen) {
+                    let add = engine::UNREADABLE * penalty / weight;
+                    c.terms[LAST_RESORT] += add;
+                    c.cost += add;
                 }
             }
             list.sort_by(|a, b| a.cost.total_cmp(&b.cost));
