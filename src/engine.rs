@@ -156,8 +156,8 @@ pub const LAST_RESORT: usize = 14;
 const THINNED: f64 = 100.0;
 /// a stroke left out costs more than one thinned,
 const DROPPED: f64 = 600.0;
-/// and a picture that cannot be read (strokes run together, an inside or a stroke gone, the same
-/// pixels as another jamo) costs more than thinning.
+/// and a picture that cannot be read (an inside or a stroke gone, the same pixels as another
+/// jamo, and, where the pen keeps a smallest gap, strokes run together) costs more than thinning.
 pub const UNREADABLE: f64 = 1000.0;
 /// Past that, what is lost weighs this many times over: a part crushed flat must not look as good
 /// to a frame as one with a single pair of strokes run together.
@@ -169,8 +169,17 @@ pub fn thick(pen: Pen) -> bool {
 }
 
 /// The last resort penalty of a candidate with these terms and this many thinned strokes.
-pub fn last_resort(terms: &[f64; TERMS.len()], thinned: usize) -> f64 {
-    let lost: f64 = [MERGE, HIDDEN, BROKEN, COUNTER, FUSED].iter().map(|&t| terms[t]).sum();
+/// Strokes of one part running together (`merge`, `fused`) make it unreadable if the pen keeps
+/// a smallest gap. Where no gap is allowed, contact is an ordinary penalty, except `abutting`:
+/// parallel strokes drawn over each other, or side by side so far that they read as one stroke of
+/// double thickness.
+pub fn last_resort(terms: &[f64; TERMS.len()], thinned: usize, pen: Pen, abutting: usize, weights: &Weights) -> f64 {
+    let contact = if pen.min_gap > 0 {
+        terms[MERGE] + terms[FUSED]
+    } else {
+        weights.merge * abutting as f64
+    };
+    let lost = contact + [HIDDEN, BROKEN, COUNTER].iter().map(|&t| terms[t]).sum::<f64>();
     let unreadable = if lost > 0.0 { UNREADABLE + SEVERITY * lost } else { 0.0 };
     THINNED * thinned as f64 + DROPPED * f64::from(u8::from(terms[DROP] > 0.0)) + unreadable
 }
@@ -181,6 +190,8 @@ pub struct Candidate {
     /// penalty per entry of [`TERMS`]
     pub terms: [f64; TERMS.len()],
     pub cost: f64,
+    /// pairs of parallel strokes drawn over each other or read as one thick stroke (`side_by_side`)
+    pub abutting: usize,
     /// human readable description of the line placement
     pub how: String,
     /// pixels at the top-left and bottom-left corners, for the paint style
@@ -306,6 +317,13 @@ fn proportion(u: &[f64], pos: &[f64], max: usize) -> f64 {
 
 fn overlap(a: (usize, usize), b: (usize, usize)) -> bool {
     a.0 < b.1 && b.0 < a.1
+}
+
+/// Whether two parallel strokes with these extents along their length, drawn with no blank between
+/// them, look like one thick stroke: they run side by side for more than half of the longer one.
+/// A short dash resting on a long bar still shows as a dash.
+fn side_by_side(a: (f64, f64), b: (f64, f64)) -> bool {
+    2.0 * (a.1.min(b.1) - a.0.max(b.0)) > (a.1 - a.0).max(b.1 - b.0)
 }
 
 /// Penalty for two parallel strokes whose pixel distance is `gap`.
@@ -458,7 +476,7 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
         for mut c in render_with(shape, width, height, thin, neighbor, weights, keep) {
             let before = c.terms[LAST_RESORT];
             c.terms[THIN] += penalty;
-            c.terms[LAST_RESORT] = last_resort(&c.terms, shape.strokes.len());
+            c.terms[LAST_RESORT] = last_resort(&c.terms, shape.strokes.len(), pen, c.abutting, weights);
             c.cost += penalty + c.terms[LAST_RESORT] - before;
             c.how.push_str(note);
             match found.iter().position(|f| f.bitmap == c.bitmap) {
@@ -496,7 +514,7 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
     lines.dedup();
 
     // x positions are chosen first: they only interact through vertical stroke spacing
-    let mut xs: Vec<(f64, f64, f64, Vec<usize>)> = placements(&sk.u, mx)
+    let mut xs: Vec<(f64, f64, f64, Vec<usize>, usize)> = placements(&sk.u, mx)
         .into_iter()
         .map(|pos| {
             let prop = w.proportion * proportion(&sk.u, &pos.iter().map(|&p| p as f64).collect::<Vec<_>>(), mx);
@@ -508,17 +526,21 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                 .sum();
             let prop = prop + w.symmetry * lopsided as f64;
             let (mut squeeze, mut merge) = (0.0, 0.0);
+            let mut abutting = 0;
             for (i, a) in vertical.iter().enumerate() {
                 for b in &vertical[i + 1..] {
                     let (l, r) = if a.a.0 < b.a.0 { (a, b) } else { (b, a) };
                     if l.a.0 != r.a.0 && overlap(yr(l), yr(r)) {
-                        let (s, m) = crowding(pos[r.a.0] as isize - (pos[l.a.0] + pen.tx) as isize, pen, w);
+                        let gap = pos[r.a.0] as isize - (pos[l.a.0] + pen.tx) as isize;
+                        let along = |s: &Seg| (sk.v[yr(s).0], sk.v[yr(s).1]);
+                        abutting += usize::from(gap < 0 || gap == 0 && side_by_side(along(l), along(r)));
+                        let (s, m) = crowding(gap, pen, w);
                         squeeze += s;
                         merge += m;
                     }
                 }
             }
-            (prop, squeeze, merge, pos)
+            (prop, squeeze, merge, pos, abutting)
         })
         .collect();
     xs.sort_by(|a, b| (a.0 + a.1 + a.2).total_cmp(&(b.0 + b.1 + b.2)).then_with(|| a.3.cmp(&b.3)));
@@ -571,7 +593,7 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
 
     let mut found: Vec<(Candidate, Vec<usize>)> = Vec::new();
     let ys = placements(&sk.v, my);
-    for (xprop, xsqueeze, xmerge, x) in &xs {
+    for (xprop, xsqueeze, xmerge, x, xabutting) in &xs {
         for y in &ys {
             for choice in &choices {
                 for shorten in [false, true] {
@@ -619,12 +641,15 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
 
                     // spacing of horizontal strokes, using the rows actually painted
                     let mut tight = Vec::new();
+                    let mut abutting = *xabutting;
                     for (i, a) in horizontal.iter().enumerate() {
                         for b in &horizontal[i + 1..] {
                             let (t, u) = if a.a.1 < b.a.1 { (a, b) } else { (b, a) };
                             if t.a.1 == u.a.1 || !overlap(xr(t), xr(u)) || kind(t.a.1) == Line::Drop || kind(u.a.1) == Line::Drop {
                                 continue;
                             }
+                            let along = |s: &Seg| (sk.u[xr(s).0], sk.u[xr(s).1]);
+                            let one_stroke = side_by_side(along(t), along(u));
                             let straddled = kind(t.a.1) == Line::Straddle || kind(u.a.1) == Line::Straddle;
                             let upper_end = (row(t.a).0 + row(t.a).1).max(row(t.b).0 + row(t.b).1);
                             let lower_start = row(u.a).0.min(row(u.b).0);
@@ -633,9 +658,11 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                             if straddled {
                                 // the two halves already separate the strokes visually
                                 if gap < 0 {
+                                    abutting += 1;
                                     terms[MERGE] += m;
                                 }
                             } else {
+                                abutting += usize::from(gap < 0 || gap == 0 && one_stroke);
                                 terms[SQUEEZE] += s;
                                 terms[MERGE] += m;
                                 if s + m > 0.0 {
@@ -854,7 +881,7 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
 
                     if thick(pen) {
                         let thinned = choice.iter().filter(|c| matches!(c, Line::Thin | Line::ThinInner)).count();
-                        terms[LAST_RESORT] = last_resort(&terms, thinned);
+                        terms[LAST_RESORT] = last_resort(&terms, thinned, pen, abutting, w);
                     }
                     let cost = terms.iter().sum::<f64>();
                     let worst = found.len() >= keep && cost >= found.last().map_or(f64::MAX, |f| f.0.cost);
@@ -874,6 +901,7 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                                 bitmap,
                                 terms,
                                 cost,
+                                abutting,
                                 how,
                                 top_left,
                                 bottom_left,

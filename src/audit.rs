@@ -11,8 +11,9 @@ pub struct Audit {
     pub touching: Vec<char>,
     /// some stroke drawn thinner than the pen
     pub thinned: Vec<char>,
-    /// some part with strokes run together, an inside or a stroke lost, or the picture of another
-    /// jamo; judged only where the pen is thick enough to be thinned
+    /// some part with an inside or a stroke lost, the picture of another jamo, or strokes run
+    /// together: any contact where the pen keeps a smallest gap (`min_gap` > 0), otherwise only
+    /// parallel strokes that read as one. Judged only where the pen is thick enough to be thinned
     pub unreadable: Vec<char>,
     /// some stroke left out
     pub dropped: Vec<char>,

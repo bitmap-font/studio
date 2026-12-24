@@ -226,6 +226,8 @@ impl<'a> Pieces<'a> {
                 for (i, t) in terms.iter_mut().enumerate() {
                     *t = a.terms[i] + b.terms[i];
                 }
+                // uprights of the two halves that meet with no blank between
+                let abutting = usize::from(spacing == 0 && facing == (Edge::Upright, Edge::Upright));
                 match usize::try_from(spacing) {
                     Ok(gap) => {
                         terms[1] += weights.squeeze * (pen.gap - gap) as f64;
@@ -254,12 +256,13 @@ impl<'a> Pieces<'a> {
                     for i in 0..TERMS.len() {
                         joined[i] = terms[i] - a.terms[i] - b.terms[i];
                     }
-                    terms[LAST_RESORT] = halves + engine::last_resort(&joined, 0);
+                    terms[LAST_RESORT] = halves + engine::last_resort(&joined, 0, pen, abutting, &weights);
                 }
                 out.push(Candidate {
                     bitmap,
                     terms,
                     cost: terms.iter().sum(),
+                    abutting: a.abutting + b.abutting + abutting,
                     how: format!("{}({left}) {} {spacing:+} {}({right}) {}", parts.0, a.how, parts.1, b.how),
                     top_left: [a.top_left.clone(), shift(&b.top_left)].concat(),
                     bottom_left: [a.bottom_left.clone(), shift(&b.bottom_left)].concat(),
