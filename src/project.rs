@@ -201,6 +201,23 @@ pub fn load(files: &Files, prefix: &str) -> (Option<Project>, Vec<Diag>) {
             }
         }
     }
+    let used = |stem: &str| {
+        let base = stem.strip_suffix(".side").unwrap_or(stem);
+        let single = base.chars().next().filter(|c| c.len_utf8() == base.len());
+        single.is_some_and(|c| {
+            let parts = ONSETS
+                .iter()
+                .chain(&CODAS)
+                .chain(&VOWELS)
+                .flat_map(|j| project.cluster.get(j).or_else(|| project.compound.get(j)).map_or(vec![*j], |p| vec![p.0, p.1]));
+            parts.into_iter().any(|p| p == c) && !(base != stem && VOWELS.contains(&c))
+        })
+    };
+    for (stem, j) in &jamo {
+        if !used(stem) {
+            diags.push(Diag::warning(&j.file, 1, "no syllable uses a source with this file name"));
+        }
+    }
     if diags.iter().any(|d| !d.warning) {
         return (None, diags);
     }
@@ -215,6 +232,11 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
         Diag::error(file, line, e.message().to_string())
     })?;
     let fail = |needle: &str, m: String| Diag::error(file, manifest_line(text, needle), m);
+    let known = |t: &toml::Table, keys: &[&str]| match t.keys().find(|k| !keys.contains(&k.as_str())) {
+        Some(k) => Err(fail(k, format!("unknown key `{k}`"))),
+        None => Ok(()),
+    };
+    known(&table, &["name", "timestamp", "compound", "cluster", "variant"])?;
     let string = |t: &toml::Table, k: &str| {
         t.get(k)
             .and_then(|v| v.as_str())
@@ -249,6 +271,7 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
         .ok_or_else(|| fail("variant", "missing [[variant]]".into()))?
     {
         let v = v.as_table().ok_or_else(|| fail("variant", "[[variant]] must be a table".into()))?;
+        known(v, &["id", "name", "cell", "draw", "stroke", "gap", "min_gap", "corner"])?;
         let (cell, draw, stroke) = (pair(v, "cell")?, pair(v, "draw")?, pair(v, "stroke")?);
         let id = string(v, "id")?;
         let gap = v.get("gap").and_then(number).ok_or_else(|| fail("gap", "`gap` must be a number".into()))?;

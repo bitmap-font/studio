@@ -135,3 +135,21 @@ fn piece_overrides_replace_consonants_and_vowels() {
     let area: usize = ga.parts.iter().map(|(r, _)| r.w * r.h).sum();
     assert_eq!(ink as usize, area);
 }
+
+#[test]
+fn a_misspelt_setting_is_an_error() {
+    let manifest = std::fs::read_to_string(source_project().join("bitkodi.toml")).unwrap();
+    let line = manifest.lines().position(|l| l.starts_with("corner")).unwrap() + 1;
+    fails(
+        with("bitkodi.toml", &manifest.replace("corner =", "conrer =")),
+        &format!("bitkodi.toml:{line}: error: unknown key `conrer`"),
+    );
+    passes(with("bitkodi.toml", &manifest));
+}
+
+#[test]
+fn a_source_nothing_uses_is_pointed_out() {
+    let result = with("consonant/ㄱ.sdie.stroke", &format!("{HEADER}path d=\"M0 0 H16\"\n"));
+    assert!(result.1.contains("ㄱ.sdie.stroke:1: warning"), "{}", result.1);
+    passes(result);
+}
