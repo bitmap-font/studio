@@ -21,6 +21,11 @@ const BALANCE: f64 = 1.5;
 const TOUCHING: f64 = 20.0;
 /// cost of a part that has no room for its strokes
 const UNFIT: f64 = 100_000.0;
+/// a picture only a couple of pen dots away from another jamo, thick pens: dearer than any
+/// reshaping of a part, far cheaper than thinning one
+const ALIKE: f64 = 20.0;
+/// how many pixels apart still counts as alike
+const NEAR: u32 = 8;
 
 /// source hash, box width, box height, pen, neighbour
 type RenderKey = (u64, usize, usize, Pen, Neighbor);
@@ -182,13 +187,19 @@ impl<'a> Pieces<'a> {
                 // fewer pixels than one dot of the pen is not a difference the eye finds
                 let dot = (self.variant.pen.tx * self.variant.pen.ty) as u32;
                 let apart = |other: &Bitmap| c.bitmap.rows.iter().zip(&other.rows).map(|(a, b)| (a ^ b).count_ones()).sum::<u32>();
-                let penalty = match taken.iter().map(apart).min() {
+                let closest = taken.iter().map(apart).min();
+                let penalty = match closest {
                     Some(0) => weight,
                     Some(n) if n < dot => weight / 2.0,
                     _ => 0.0,
                 };
-                c.terms[DISTINCT] = penalty;
-                c.cost += penalty;
+                let alike = if engine::thick(self.variant.pen) && closest.is_some_and(|n| n > 0 && n <= NEAR) {
+                    ALIKE
+                } else {
+                    0.0
+                };
+                c.terms[DISTINCT] = penalty + alike;
+                c.cost += penalty + alike;
                 // also on top of an unreadable candidate, or crushed jamo collide for free
                 if penalty == weight && engine::thick(self.variant.pen) {
                     c.terms[LAST_RESORT] += engine::UNREADABLE;

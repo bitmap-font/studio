@@ -4,6 +4,7 @@ use std::path::Path;
 
 use bitkodi::audit::audit;
 use bitkodi::check::check_dir;
+use bitkodi::typeset::decompose;
 
 #[test]
 fn no_two_parts_of_a_syllable_are_closer_than_the_smallest_gap() {
@@ -79,4 +80,42 @@ fn the_coda_of_the_wide_reul_has_five_rows_and_a_straight_middle_bar() {
     let ink: Vec<usize> = drawn.lines().skip(coda.y).take(5).map(|row| row.matches('#').count()).collect();
     // three bars with an upright of two pixels between each pair
     assert!(ink[0] >= 9 && ink[2] >= 9 && ink[4] >= 9 && ink[1] == 2 && ink[3] == 2, "{drawn}");
+}
+
+/// Syllables of one variant that differ only in `from` against `to` and by at most eight pixels.
+fn alike(id: &str, from: (char, char), swap: impl Fn((char, char, Option<char>)) -> Option<(char, char, Option<char>)>) -> Vec<String> {
+    let checked = check_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/bitkodi"), &Default::default());
+    let (_, fonts) = checked.result.unwrap_or_else(|| panic!("{:?}", checked.diags));
+    let font = fonts.iter().find(|f| f.variant.id == id).expect("the variant");
+    let by_parts: std::collections::HashMap<_, _> = font.glyphs.iter().map(|g| (decompose(g.char), g)).collect();
+    let pairs: Vec<String> = font
+        .glyphs
+        .iter()
+        .filter_map(|g| {
+            let other = by_parts[&swap(decompose(g.char))?];
+            let apart: u32 = g.bitmap.rows.iter().zip(&other.bitmap.rows).map(|(a, b)| (a ^ b).count_ones()).sum();
+            (apart <= 8).then(|| format!("{}{}:{apart}", g.char, other.char))
+        })
+        .collect();
+    println!("{id} {from:?}: {} alike", pairs.len());
+    pairs
+}
+
+/// ㅈ is ㅅ under a bar, and the bar must not be thinned away into looking like ㅅ: the upright head
+/// of its slant lies inside the bar, which hides nothing.
+#[test]
+fn the_bold_codas_siot_and_jieut_stay_apart() {
+    let near = alike("8x2", ('ㅅ', 'ㅈ'), |(o, v, c)| (c == Some('ㅅ')).then_some((o, v, Some('ㅈ'))));
+    assert!(near.is_empty(), "{} pairs, e.g. {:?}", near.len(), &near[..near.len().min(10)]);
+}
+
+/// A second tick is all that tells these vowels apart, so a frame must leave room to see it.
+/// (ㅓ and ㅕ of the wide variant are left out: the ticks of 너 and 녀 are one pixel long there,
+/// seven pixels apart.)
+#[test]
+fn one_tick_and_two_stay_apart_in_the_thick_variants() {
+    for (id, one, two) in [("8x2", 'ㅏ', 'ㅑ'), ("8x2", 'ㅓ', 'ㅕ'), ("16", 'ㅏ', 'ㅑ')] {
+        let near = alike(id, (one, two), |(o, v, c)| (v == one).then_some((o, two, c)));
+        assert!(near.is_empty(), "{id} {one}/{two}: {} pairs, e.g. {:?}", near.len(), &near[..near.len().min(10)]);
+    }
 }

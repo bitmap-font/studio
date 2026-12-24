@@ -1,66 +1,40 @@
-//! Counts syllables that differ only by one look-alike jamo and whose pictures are almost the same.
-//! `cargo run --release --example pairs`
-//!
-//! Almost the same: at most one stroke width squared of pixels differ per pen dot, two dots in all
-//! (`2 * tx * ty`). Each look-alike differs by a tick, a bar or a dash, which is at least that big
-//! when it can be seen.
+//! How far apart any two jamo of one position are: the pixels that differ between syllables that
+//! share the other two jamo. Catches a jamo drifting toward another, whether or not they look alike
+//! on paper.
+//! `cargo run --release --example pairs` prints, per variant, a line for every pair:
+//! `variant position a b minimum count<=8 example`. A missing coda is written `-`.
 
 use std::path::Path;
 
 use bitkodi::check::check_dir;
-use bitkodi::typeset::{decompose, Font};
+use bitkodi::project::{CODAS, ONSETS, VOWELS};
 
-const PAIRS: [(char, char); 9] = [
-    ('ㅈ', 'ㅊ'),
-    ('ㅅ', 'ㅈ'),
-    ('ㅇ', 'ㅎ'),
-    ('ㄱ', 'ㅋ'),
-    ('ㄷ', 'ㅌ'),
-    ('ㄴ', 'ㄷ'),
-    ('ㄷ', 'ㄹ'),
-    ('ㅁ', 'ㅂ'),
-    ('ㅁ', 'ㅇ'),
-];
-
-fn differing(font: &Font, a: usize, b: usize) -> u32 {
-    font.glyphs[a].bitmap.rows.iter().zip(&font.glyphs[b].bitmap.rows).map(|(x, y)| (x ^ y).count_ones()).sum()
-}
+const NEAR: u32 = 8;
 
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let checked = check_dir(&root.join("fonts/bitkodi"), &Default::default());
     let (_, fonts) = checked.result.unwrap_or_else(|| panic!("{:?}", checked.diags));
-    let out = root.join("out");
-    std::fs::create_dir_all(&out).unwrap();
+    let codas: Vec<char> = std::iter::once('-').chain(CODAS).collect();
+    // position, its jamo, and the code point distance between neighbouring ones
+    let positions: [(&str, &[char], usize); 3] = [("onset", &ONSETS, 588), ("vowel", &VOWELS, 28), ("coda", &codas, 1)];
     for font in &fonts {
-        let limit = 2 * (font.variant.pen.tx * font.variant.pen.ty) as u32;
-        let mut list = String::new();
-        println!("== {} (at most {limit} pixels apart)", font.variant.id);
-        for (a, b) in PAIRS {
-            for onset in [true, false] {
-                let (mut close, mut total, mut example) = (0, 0, String::new());
-                for (i, glyph) in font.glyphs.iter().enumerate() {
-                    let (o, v, c) = decompose(glyph.char);
-                    if (if onset { Some(o) } else { c }) != Some(a) {
-                        continue;
-                    }
-                    let Some(j) = font.glyphs.iter().position(|g| decompose(g.char) == if onset { (b, v, c) } else { (o, v, Some(b)) }) else {
-                        continue;
-                    };
-                    total += 1;
-                    let apart = differing(font, i, j);
-                    if apart <= limit {
-                        close += 1;
-                        let pair = format!("{}{}:{apart}", glyph.char, font.glyphs[j].char);
-                        list += &format!("{pair}\n");
-                        if example.is_empty() {
-                            example = pair;
+        for (position, jamo, step) in positions {
+            for a in 0..jamo.len() {
+                for b in a + 1..jamo.len() {
+                    let (mut least, mut near, mut example) = (u32::MAX, 0, String::new());
+                    // every syllable with `a` in this position
+                    for i in (0..font.glyphs.len()).filter(|i| i / step % jamo.len() == a) {
+                        let (one, other) = (&font.glyphs[i], &font.glyphs[i + (b - a) * step]);
+                        let apart: u32 = one.bitmap.rows.iter().zip(&other.bitmap.rows).map(|(x, y)| (x ^ y).count_ones()).sum();
+                        near += u32::from(apart <= NEAR);
+                        if apart < least {
+                            (least, example) = (apart, format!("{}{}", one.char, other.char));
                         }
                     }
+                    println!("{} {position} {} {} {least} {near} {example}", font.variant.id, jamo[a], jamo[b]);
                 }
-                println!("  {a}/{b} {}: {close}/{total} {example}", if onset { "onset" } else { "coda" });
             }
         }
-        std::fs::write(out.join(format!("pairs-{}.txt", font.variant.id)), list).unwrap();
     }
 }

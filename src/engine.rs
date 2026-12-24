@@ -1,6 +1,6 @@
 //! Degrades one stroke source into a pixel box: enumerate line placements, score them, keep the best.
 
-use crate::source::{Point, Shape, Stroke};
+use crate::source::{Shape, Stroke};
 
 /// Small bitmap, at most 32 pixels wide. Bit `x` of `rows[y]` is pixel (x, y).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -198,15 +198,30 @@ pub fn carried(strokes: &[Stroke]) -> Vec<bool> {
             Stroke::Ellipse(..) => None,
         })
     };
+    let heads = slant_heads(strokes);
     strokes
         .iter()
         .enumerate()
         .map(|(i, s)| {
             let Stroke::Segment(a, b) = *s else { return false };
             let joins = [a, b].iter().all(|&p| others(i).any(|(c, d)| c == p || d == p));
+            joins || heads[i]
+        })
+        .collect()
+}
+
+/// For each stroke, whether it is an upright running down into a slant.
+fn slant_heads(strokes: &[Stroke]) -> Vec<bool> {
+    strokes
+        .iter()
+        .map(|s| {
+            let Stroke::Segment(a, b) = *s else { return false };
             let foot = if a.1 > b.1 { a } else { b };
-            let slant_below = |(c, d): (Point, Point)| c.0 != d.0 && c.1 != d.1 && (c == foot && d.1 > foot.1 || d == foot && c.1 > foot.1);
-            joins || a.0 == b.0 && others(i).any(slant_below)
+            let slant_below = |o: &Stroke| match *o {
+                Stroke::Segment(c, d) => c.0 != d.0 && c.1 != d.1 && (c == foot && d.1 > foot.1 || d == foot && c.1 > foot.1),
+                Stroke::Ellipse(..) => false,
+            };
+            a.0 == b.0 && strokes.iter().any(slant_below)
         })
         .collect()
 }
@@ -561,6 +576,7 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
     let enclosed = source_holes(&sk);
     let forks = forks(&sk);
     let carried = carried(&shape.strokes);
+    let heads = slant_heads(&shape.strokes);
 
     let horizontal: Vec<&Seg> = sk.segs.iter().filter(|s| s.a.1 == s.b.1).collect();
     let vertical: Vec<&Seg> = sk.segs.iter().filter(|s| s.a.0 == s.b.0).collect();
@@ -907,7 +923,8 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                             ears.0 += 1;
                             ears.1 += usize::from(covered(y0));
                         }
-                        if (y0..y1).all(covered) || y1 > y0 && (stub(top, y0) || stub(bottom, y1 - 1)) {
+                        // the upright head of a slant shows with the slant
+                        if !heads[v.stroke] && ((y0..y1).all(covered) || y1 > y0 && (stub(top, y0) || stub(bottom, y1 - 1))) {
                             terms[HIDDEN] += w.hidden;
                         }
                     }
