@@ -162,8 +162,10 @@ impl<'a> Pieces<'a> {
         }
     }
 
-    /// Every jamo that can stand where `jamo` does, in the same box. The least distorted picks its
-    /// bitmap first; a later one pays for reading the same as an earlier one.
+    /// Every jamo that can stand where `jamo` does, in the same box. One picks its bitmap at a
+    /// time, and a later one pays for reading the same as an earlier one. The least distorted goes
+    /// first; with a thick pen, which has few pictures to choose from, that is judged after what it
+    /// pays, so a jamo with another picture left does not take the only one of its neighbour.
     fn group(&mut self, jamo: char, form: Form, w: usize, h: usize) {
         let simple = |side: Side| {
             VOWELS
@@ -177,44 +179,59 @@ impl<'a> Pieces<'a> {
             Form::Coda => CODAS.to_vec(),
             Form::Vowel => simple(self.project.side(jamo)),
         };
-        let weight = self.cache.weights.distinct;
         let mut lists: Vec<(char, Vec<Candidate>)> = peers.iter().map(|&p| (p, self.candidates(p, form, w, h))).collect();
         // stable: equally good jamo keep their dictionary order
         lists.sort_by(|a, b| a.1.first().map_or(UNFIT, |c| c.cost).total_cmp(&b.1.first().map_or(UNFIT, |c| c.cost)));
-        let mut taken: HashSet<Bitmap> = HashSet::new();
-        for (peer, mut list) in lists {
-            for c in &mut list {
-                // fewer pixels than one dot of the pen is not a difference the eye finds
-                let dot = (self.variant.pen.tx * self.variant.pen.ty) as u32;
-                let apart = |other: &Bitmap| c.bitmap.rows.iter().zip(&other.rows).map(|(a, b)| (a ^ b).count_ones()).sum::<u32>();
-                let closest = taken.iter().map(apart).min();
-                let penalty = match closest {
-                    Some(0) => weight,
-                    Some(n) if n < dot => weight / 2.0,
-                    _ => 0.0,
-                };
-                let alike = if engine::thick(self.variant.pen) && closest.is_some_and(|n| n > 0 && n <= NEAR) {
-                    ALIKE
-                } else {
-                    0.0
-                };
-                c.terms[DISTINCT] = penalty + alike;
-                c.cost += penalty + alike;
-                // also on top of an unreadable candidate, or crushed jamo collide for free
-                // under a dot apart reads as the same letter too: dearer than thinning, yet not as
-                // dear as the very same picture
-                if penalty > 0.0 && engine::thick(self.variant.pen) {
-                    let add = engine::UNREADABLE * penalty / weight;
-                    c.terms[LAST_RESORT] += add;
-                    c.cost += add;
-                }
-            }
-            list.sort_by(|a, b| a.cost.total_cmp(&b.cost));
-            if let Some(best) = list.first() {
-                taken.insert(best.bitmap.clone());
-            }
+        let mut taken: Vec<Bitmap> = Vec::new();
+        while !lists.is_empty() {
+            let judged = |list: &[Candidate]| {
+                let mut list = list.to_vec();
+                list.iter_mut().for_each(|c| self.tell_apart(c, &taken));
+                list.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+                list
+            };
+            let cost = |list: &[Candidate]| list.first().map_or(UNFIT, |c| c.cost);
+            let next = if engine::thick(self.variant.pen) {
+                let costs: Vec<f64> = lists.iter().map(|l| cost(&judged(&l.1))).collect();
+                (0..costs.len()).min_by(|&a, &b| costs[a].total_cmp(&costs[b])).expect("a jamo is left")
+            } else {
+                0
+            };
+            let list = judged(&lists[next].1);
+            let (peer, _) = lists.remove(next);
+            taken.extend(list.first().map(|c| c.bitmap.clone()));
             let piece = self.piece(peer, form, w, h, list);
             self.made.insert((peer, form, w, h), piece);
+        }
+    }
+
+    /// Adds what `c` pays for reading like one of the pictures `taken`.
+    fn tell_apart(&self, c: &mut Candidate, taken: &[Bitmap]) {
+        let pen = self.variant.pen;
+        let weight = self.cache.weights.distinct;
+        // fewer pixels than one dot of the pen is not a difference the eye finds
+        let dot = (pen.tx * pen.ty) as u32;
+        let apart = |other: &Bitmap| c.bitmap.rows.iter().zip(&other.rows).map(|(a, b)| (a ^ b).count_ones()).sum::<u32>();
+        let closest = taken.iter().map(apart).min();
+        let penalty = match closest {
+            Some(0) => weight,
+            Some(n) if n < dot => weight / 2.0,
+            _ => 0.0,
+        };
+        let alike = if engine::thick(pen) && closest.is_some_and(|n| n > 0 && n <= NEAR) {
+            ALIKE
+        } else {
+            0.0
+        };
+        c.terms[DISTINCT] = penalty + alike;
+        c.cost += penalty + alike;
+        // also on top of an unreadable candidate, or crushed jamo collide for free
+        // under a dot apart reads as the same letter too: dearer than thinning, yet not as
+        // dear as the very same picture
+        if penalty > 0.0 && engine::thick(pen) {
+            let add = engine::UNREADABLE * penalty / weight;
+            c.terms[LAST_RESORT] += add;
+            c.cost += add;
         }
     }
 

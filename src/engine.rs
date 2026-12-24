@@ -530,8 +530,7 @@ fn forks(sk: &Skeleton) -> Vec<(Vertex, Vertex)> {
 pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Neighbor, weights: &Weights, keep: usize) -> Vec<Candidate> {
     // a pen of one pixel has no room to keep every stroke: there an unseen one is only counted,
     // since buying it back makes syllables look alike
-    let every_stroke = thick(pen);
-    let mut found = render_with(shape, width, height, pen, every_stroke, neighbor, weights, keep);
+    let mut found = render_with(shape, width, height, pen, pen, neighbor, weights, keep);
     let upright = shape.strokes.iter().any(|s| match s {
         Stroke::Segment(a, b) => a.0 == b.0,
         Stroke::Ellipse(..) => true,
@@ -547,7 +546,7 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
     }
     for (thin, penalty, note) in lighter {
         // the whole part is thinned: its last resort penalty is replaced, not added to
-        for mut c in render_with(shape, width, height, thin, every_stroke, neighbor, weights, keep) {
+        for mut c in render_with(shape, width, height, thin, pen, neighbor, weights, keep) {
             let before = c.terms[LAST_RESORT];
             c.terms[THIN] += penalty;
             c.terms[LAST_RESORT] = last_resort(&c.terms, shape.strokes.len(), pen, c.abutting, c.invisible, weights);
@@ -568,11 +567,16 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
     found
 }
 
-/// `every_stroke` is the variant's demand, not this pen's: a thick variant's parts keep it when
-/// tried with a thinner pen.
+/// `demand` is the variant's pen, not the one drawing: a thick variant's parts keep its demands
+/// when tried with a thinner pen.
 #[allow(clippy::too_many_arguments)]
-fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, every_stroke: bool, neighbor: Neighbor, weights: &Weights, keep: usize) -> Vec<Candidate> {
+fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, demand: Pen, neighbor: Neighbor, weights: &Weights, keep: usize) -> Vec<Candidate> {
     let sk = skeleton(shape);
+    let every_stroke = thick(demand);
+    // a blank smaller than one dot of the pen is no inside the eye finds
+    let dot = demand.tx * demand.ty;
+    // how far a crowded bar may be cut back: a pixel, or far enough to open an inside
+    let cuts = if every_stroke { vec![0, 1, dot] } else { vec![0, 1] };
     if width < pen.tx || height < pen.ty {
         return Vec::new();
     }
@@ -676,7 +680,7 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, every_strok
     for (xprop, xsqueeze, xmerge, x, xabutting) in &xs {
         for y in &ys {
             for choice in &choices {
-                for shorten in [false, true] {
+                for &cut in &cuts {
                     let mut terms = [0.0; TERMS.len()];
                     // a straddled bar sits halfway between its two rows
                     let centre = |i: usize| {
@@ -754,7 +758,7 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, every_strok
 
                     // shortening the free end of a crowded middle bar
                     let mut short = Vec::new();
-                    if shorten {
+                    if cut > 0 {
                         for (si, s) in horizontal.iter().enumerate() {
                             let line = s.a.1;
                             if s.ellipse.is_some() || line == lines[0] || line == *lines.last().unwrap() || !tight.iter().any(|t| t.0 == line || t.1 == line) {
@@ -767,7 +771,7 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, every_strok
                                 for t in tight.iter().filter(|t| t.0 == line || t.1 == line) {
                                     terms[SQUEEZE] -= t.2 * w.relief;
                                 }
-                                terms[SHORTEN] += w.shorten;
+                                terms[SHORTEN] += w.shorten * cut as f64;
                             }
                         }
                         if short.is_empty() {
@@ -820,11 +824,12 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, every_strok
                             let (l, r) = if s.a.0 < s.b.0 { (s.a, s.b) } else { (s.b, s.a) };
                             let (mut x0, mut x1) = (x[l.0], x[r.0] + pen.tx);
                             for &(si, right) in &short {
-                                if si == this_bar && x1 - x0 > pen.tx {
+                                if si == this_bar {
+                                    let by = cut.min((x1 - x0).saturating_sub(pen.tx));
                                     if right {
-                                        x1 -= 1
+                                        x1 -= by
                                     } else {
-                                        x0 += 1
+                                        x0 += by
                                     }
                                 }
                             }
@@ -970,7 +975,13 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, every_strok
                     let lost = enclosed.saturating_sub(holes(&bitmap)) + closed + usize::from(shut);
                     terms[COUNTER] = w.counter * lost as f64;
 
-                    let invisible = invisible(&strokes, &bitmap, &carried, |_, _| false);
+                    let mut invisible = invisible(&strokes, &bitmap, &carried, |_, _| false);
+                    // a part with no inside is one blot: no more than one of its strokes is seen,
+                    // whichever pixels each of them painted
+                    let ink: u32 = bitmap.rows.iter().map(|r| r.count_ones()).sum();
+                    if every_stroke && width * height - (ink as usize) < dot {
+                        invisible = invisible.max(shape.strokes.len() - 1);
+                    }
                     // a line left out on purpose has already paid as a drop
                     let dropped: usize = choice
                         .iter()
