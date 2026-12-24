@@ -777,7 +777,7 @@ pub fn readable_fit(project: &Project, variant: &Variant, cache: &Cache) -> Hash
     some_frame(project, variant, cache, |c| c.terms[LAST_RESORT] < engine::UNREADABLE).0
 }
 
-/// Tries every frame: the syllables for which one has all parts `good`, and, summed over (vowel,
+/// Tries every frame that leaves a blank between parts side by side: the syllables for which one has all parts `good`, and, summed over (vowel,
 /// coda), the most onsets a single frame serves that way.
 fn some_frame(project: &Project, variant: &Variant, cache: &Cache, good: impl Fn(&Candidate) -> bool) -> (HashSet<char>, usize) {
     let mut pieces = Pieces::new(project, variant, cache);
@@ -791,8 +791,12 @@ fn some_frame(project: &Project, variant: &Variant, cache: &Cache, good: impl Fn
             let stages = stages(project, vowel, coda);
             let options = stages.map(|jamo| {
                 let Some(jamo) = jamo else { return vec![(0, 0)] };
-                let (of, min) = extent(variant, project.side(jamo));
-                (min..=of).flat_map(|size| (pen.min_gap..=pen.gap).map(move |gap| (size, gap))).collect()
+                let side = project.side(jamo);
+                let (of, min) = extent(variant, side);
+                // a frame that runs parts side by side together is not readable, see `stage_penalty`
+                let beside = engine::thick(pen) && matches!(side, Side::Left | Side::Right);
+                let least = if beside { pen.min_gap.max(1) } else { pen.min_gap };
+                (min..=of).flat_map(|size| (least..=pen.gap).map(move |gap| (size, gap))).collect()
             });
             let form = onset_form(project, stages);
             let layout = Layout::new(project, variant, stages);
