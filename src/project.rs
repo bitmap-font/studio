@@ -130,10 +130,24 @@ pub fn load(files: &Files, prefix: &str) -> (Option<Project>, Vec<Diag>) {
     for (path, text) in files {
         let file = format!("{prefix}{path}");
         if let Some(stem) = path.strip_suffix(".stroke").and_then(|p| p.split_once('/')).map(|p| p.1) {
+            let folder = path.split_once('/').map_or("", |p| p.0);
+            let base = stem.strip_suffix(".side").unwrap_or(stem);
+            let mut chars = base.chars();
+            let single = chars.next().filter(|_| chars.next().is_none());
+            let misplaced = single.is_some_and(|c| match folder {
+                "vowel" => ONSETS.contains(&c) || CODAS.contains(&c),
+                _ => VOWELS.contains(&c),
+            });
+            if misplaced {
+                diags.push(Diag::error(&file, 1, format!("`{base}` does not belong in {folder}/")));
+                continue;
+            }
             match source::parse(&file, text) {
                 Ok((shape, warnings)) => {
                     diags.extend(warnings);
-                    jamo.insert(stem.to_string(), Jamo { file, shape });
+                    if let Some(first) = jamo.insert(stem.to_string(), Jamo { file: file.clone(), shape }) {
+                        diags.push(Diag::error(&file, 1, format!("`{stem}` is already defined in {}", first.file)));
+                    }
                 }
                 Err(d) => diags.push(d),
             }
@@ -251,20 +265,30 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
             .and_then(|a| Some((number(&a[0])?, number(&a[1])?)))
             .ok_or_else(|| fail(k, format!("`{k}` must be [width, height]")))
     };
+    let one = |s: &str| {
+        let mut chars = s.chars();
+        chars.next().filter(|_| chars.next().is_none())
+    };
     let recipes = |k: &str| -> Result<BTreeMap<char, (char, char)>, Diag> {
         let section = table.get(k).and_then(|v| v.as_table()).ok_or_else(|| fail(k, format!("missing [{k}]")))?;
         section
             .iter()
             .map(|(name, parts)| {
-                let parts: Option<Vec<char>> = parts.as_array().map(|a| a.iter().filter_map(|p| p.as_str()?.chars().next()).collect());
-                match (name.chars().next(), parts.as_deref()) {
+                let parts: Option<Vec<char>> = parts.as_array().and_then(|a| a.iter().map(|p| one(p.as_str()?)).collect());
+                match (one(name), parts.as_deref()) {
                     (Some(c), Some([a, b])) => Ok((c, (*a, *b))),
                     _ => Err(fail(name, format!("`{name}` must list two jamo"))),
                 }
             })
             .collect()
     };
-    let mut variants = Vec::new();
+    let (compound, cluster) = (recipes("compound")?, recipes("cluster")?);
+    if let Some(c) = compound.keys().find(|c| cluster.contains_key(c)) {
+        return Err(fail(&c.to_string(), format!("`{c}` is in both [compound] and [cluster]")));
+    }
+    // both end up in output file names
+    let file_part = |s: &str| !s.is_empty() && !s.starts_with('.') && !s.contains(['/', '\\', ':', '\0']);
+    let mut variants: Vec<Variant> = Vec::new();
     for v in table
         .get("variant")
         .and_then(|v| v.as_array())
@@ -277,6 +301,13 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
         let gap = v.get("gap").and_then(number).ok_or_else(|| fail("gap", "`gap` must be a number".into()))?;
         let min_gap = v.get("min_gap").and_then(number).ok_or_else(|| fail("min_gap", "`min_gap` must be a number".into()))?;
         let at = format!("\"{id}\"");
+        if !file_part(&id) || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(fail(&at, format!("variant id `{id}` must be ASCII letters, digits, `-` or `_`")));
+        }
+        // the default macOS file system does not tell case apart
+        if let Some(other) = variants.iter().find(|o| o.id.eq_ignore_ascii_case(&id)) {
+            return Err(fail(&at, format!("variant id `{id}` writes the same files as `{}`", other.id)));
+        }
         if draw.0 > cell.0 || draw.1 > cell.1 {
             return Err(fail(&at, format!("variant `{id}`: drawing area exceeds the cell")));
         }
@@ -302,16 +333,20 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
             iyagi_corner,
         });
     }
+    let name = string(&table, "name")?;
+    if !file_part(&name) {
+        return Err(fail("name", format!("`name` is used in file names and cannot be `{name}`")));
+    }
     Ok(Project {
-        name: string(&table, "name")?,
+        name,
         timestamp: table
             .get("timestamp")
             .and_then(|v| v.as_integer())
             .ok_or_else(|| fail("timestamp", "`timestamp` must be an integer".into()))?,
         variants,
         jamo: BTreeMap::new(),
-        compound: recipes("compound")?,
-        cluster: recipes("cluster")?,
+        compound,
+        cluster,
         overrides: Vec::new(),
     })
 }

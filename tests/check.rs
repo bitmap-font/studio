@@ -153,3 +153,28 @@ fn a_source_nothing_uses_is_pointed_out() {
     assert!(result.1.contains("ㄱ.sdie.stroke:1: warning"), "{}", result.1);
     passes(result);
 }
+
+#[test]
+fn two_variants_that_would_write_the_same_files_are_an_error() {
+    let manifest = std::fs::read_to_string(source_project().join("bitkodi.toml")).unwrap();
+    for id in ["8", "8X2", "a/b", ".."] {
+        let renamed = manifest.replace("id = \"16\"", &format!("id = \"{id}\""));
+        fails(with("bitkodi.toml", &renamed), "bitkodi.toml:");
+    }
+}
+
+#[test]
+fn a_source_in_the_wrong_folder_is_an_error() {
+    // vowel/ㄱ.stroke would otherwise replace consonant/ㄱ without a word
+    let source = std::fs::read_to_string(source_project().join("consonant/ㄱ.stroke")).unwrap();
+    fails(with("vowel/ㄱ.stroke", &source), "vowel/ㄱ.stroke:1");
+    fails(with("consonant/ㅏ.stroke", &source), "consonant/ㅏ.stroke:1");
+}
+
+#[test]
+fn a_recipe_entry_that_names_a_jamo_twice_is_an_error() {
+    let manifest = std::fs::read_to_string(source_project().join("bitkodi.toml")).unwrap();
+    for extra in ["\"ㄲx\" = [\"ㄱ\", \"ㄱ\"]", "\"ㅘ\" = [\"ㄱ\", \"ㄱ\"]", "\"ㅥ\" = [\"ㄴ\", \"ㄴ\", 3]"] {
+        fails(with("bitkodi.toml", &manifest.replace("[cluster]\n", &format!("[cluster]\n{extra}\n"))), "bitkodi.toml:");
+    }
+}
