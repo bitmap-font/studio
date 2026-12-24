@@ -110,6 +110,7 @@ cargo test --release                      # review의 HTTP 테스트는 localhos
 cargo run --release --example score       # 정답지 채점(override 끔), 자음 하나 빼기, 이야기체 대조
 cargo run --release --example show -- 를각  # 세 갈래 텍스트 그림. --lowest: 점수 낮은 10자, --why: 조각별 후보
 cargo run --release --example counters    # 속이 막힌 음절 전수 세기(점수 코드와 무관)
+cargo run --release --example vowels -- DIR  # dalmoori 저장소 DIR의 모음 조각과 대조(보고용)
 ```
 
 정답지와 채점 기준은 [`testdata/ref/README.md`](testdata/ref/README.md).
