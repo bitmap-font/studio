@@ -211,8 +211,7 @@ impl<'a> Pieces<'a> {
         let weight = self.cache.weights.distinct;
         // fewer pixels than one dot of the pen is not a difference the eye finds
         let dot = (pen.tx * pen.ty) as u32;
-        let apart = |other: &Bitmap| c.bitmap.rows.iter().zip(&other.rows).map(|(a, b)| (a ^ b).count_ones()).sum::<u32>();
-        let closest = taken.iter().map(apart).min();
+        let closest = taken.iter().map(|other| apart(&c.bitmap, other)).min();
         let penalty = match closest {
             Some(0) => weight,
             Some(n) if n < dot => weight / 2.0,
@@ -579,7 +578,74 @@ fn stage_penalty(project: &Project, weights: Weights, variant: &Variant, jamo: c
     gap + weights.proportion * (got - wanted(project, jamo)).powi(2)
 }
 
-fn choose_frame(pieces: &mut Pieces, stages: [Option<char>; 3]) -> Option<FrameChoice> {
+/// The parts of a syllable in this frame with their boxes, onset last, and the picture they make.
+/// `Err` names the jamo that has no room, or is `None` if the frame has no boxes.
+fn compose(pieces: &mut Pieces, onset: char, stages: [Option<char>; 3], frame: Frame) -> Result<Composed, Option<(char, Rect)>> {
+    let (project, variant) = (pieces.project, pieces.variant);
+    let layout = Layout::new(project, variant, stages);
+    let (placed, onset_box) = boxes(variant, &layout, frame).ok_or(None)?;
+    let mut bitmap = Bitmap::new(variant.draw.0, variant.draw.1);
+    let mut parts = Vec::new();
+    let mut corners = (Vec::new(), Vec::new());
+    let before = stages
+        .into_iter()
+        .zip(placed)
+        .enumerate()
+        .filter_map(|(i, (j, r))| Some((j?, if i == 0 { Form::Coda } else { Form::Vowel }, r?)));
+    for (jamo, form, r) in before.chain([(onset, onset_form(project, stages), onset_box)]) {
+        let piece = pieces.get(jamo, form, r.w, r.h);
+        bitmap.blit(piece.bitmap().ok_or(Some((jamo, r)))?, r.x, r.y);
+        if piece.replaced.is_none() {
+            let best = &piece.candidates[0];
+            corners.0.extend(best.top_left.iter().map(|p| (p.0 + r.x, p.1 + r.y)));
+            corners.1.extend(best.bottom_left.iter().map(|p| (p.0 + r.x, p.1 + r.y)));
+        }
+        parts.push((r, piece));
+    }
+    if variant.iyagi_corner {
+        for (x, y) in corners.0 {
+            if x >= 1 && (x < 2 || !bitmap.get(x - 2, y)) {
+                bitmap.set(x - 1, y);
+            }
+        }
+        for (x, y) in corners.1 {
+            bitmap.clear(x, y);
+        }
+    }
+    Ok(Composed { bitmap, parts })
+}
+
+struct Composed {
+    bitmap: Bitmap,
+    parts: Vec<(Rect, Arc<Piece>)>,
+}
+
+/// Pixels in which two pictures of the same size differ.
+fn apart(a: &Bitmap, b: &Bitmap) -> u32 {
+    a.rows.iter().zip(&b.rows).map(|(a, b)| (a ^ b).count_ones()).sum()
+}
+
+/// The syllables of the frames chosen so far, under the two parts each shares with a neighbour:
+/// onset and coda (other vowels), and onset and vowel (other codas).
+type Drawn = HashMap<(char, Option<char>, Option<char>), Vec<Bitmap>>;
+
+fn neighbours(onset: char, vowel: char, coda: Option<char>) -> [(char, Option<char>, Option<char>); 2] {
+    [(onset, None, coda), (onset, Some(vowel), None)]
+}
+
+/// How many onsets would read, in this frame, like a syllable another vowel or coda already has.
+fn alike_syllables(pieces: &mut Pieces, vowel: char, stages: [Option<char>; 3], frame: Frame, drawn: &Drawn) -> usize {
+    ONSETS
+        .iter()
+        .filter(|&&onset| {
+            let Ok(syllable) = compose(pieces, onset, stages, frame) else { return false };
+            let others = neighbours(onset, vowel, stages[0]).into_iter().filter_map(|key| drawn.get(&key)).flatten();
+            others.into_iter().any(|other| apart(&syllable.bitmap, other) <= NEAR)
+        })
+        .count()
+}
+
+fn choose_frame(pieces: &mut Pieces, vowel: char, stages: [Option<char>; 3], drawn: &Drawn) -> Option<FrameChoice> {
     let project = pieces.project;
     let variant = pieces.variant;
     let pen = variant.pen;
@@ -644,12 +710,26 @@ fn choose_frame(pieces: &mut Pieces, stages: [Option<char>; 3]) -> Option<FrameC
     }
     // ties keep the enumeration order: wider gaps before narrower, smaller parts before larger
     all.sort_by(|a, b| a.2.total_cmp(&b.2));
-    let (frame, penalty, total) = *all.first()?;
+    let (mut frame, mut penalty, mut total) = *all.first()?;
+    // Boxes of different sizes can still put two vowels in nearly the same place, which only the
+    // whole syllables show. That only adds, so no frame dearer than the best so far can win.
+    if engine::thick(pen) {
+        total += ALIKE * alike_syllables(pieces, vowel, stages, frame, drawn) as f64;
+        for &(f, p, t) in &all[1..] {
+            if t >= total {
+                break;
+            }
+            let t = t + ALIKE * alike_syllables(pieces, vowel, stages, f, drawn) as f64;
+            if t < total {
+                (frame, penalty, total) = (f, p, t);
+            }
+        }
+    }
     Some(FrameChoice {
         frame,
         penalty,
         total,
-        others: all.iter().skip(1).take(4).map(|a| (a.0, a.2)).collect(),
+        others: all.iter().filter(|a| a.0 != frame).take(4).map(|a| (a.0, a.2)).collect(),
     })
 }
 
@@ -684,6 +764,7 @@ pub fn syllables() -> impl Iterator<Item = char> {
 fn typeset_variant(project: &Project, variant: &Variant, cache: &Cache) -> Result<Font, Diag> {
     let mut pieces = Pieces::new(project, variant, cache);
     let mut frames: HashMap<(char, Option<char>), Arc<FrameChoice>> = HashMap::new();
+    let mut drawn = Drawn::new();
     let mut glyphs = Vec::with_capacity(11172);
     for c in syllables() {
         let (onset, vowel, coda) = decompose(c);
@@ -698,43 +779,22 @@ fn typeset_variant(project: &Project, variant: &Variant, cache: &Cache) -> Resul
         let frame = match frames.entry((vowel, coda)) {
             Entry::Occupied(e) => e.get().clone(),
             Entry::Vacant(e) => {
-                let choice = choose_frame(&mut pieces, stages).ok_or_else(|| fail("no frame fits the drawing area".into()))?;
+                let choice = choose_frame(&mut pieces, vowel, stages, &drawn).ok_or_else(|| fail("no frame fits the drawing area".into()))?;
+                for onset in ONSETS {
+                    if let Ok(syllable) = compose(&mut pieces, onset, stages, choice.frame) {
+                        for key in neighbours(onset, vowel, coda) {
+                            drawn.entry(key).or_default().push(syllable.bitmap.clone());
+                        }
+                    }
+                }
                 e.insert(Arc::new(choice)).clone()
             }
         };
-        let layout = Layout::new(project, variant, stages);
-        let (placed, onset_box) = boxes(variant, &layout, frame.frame).expect("a chosen frame has boxes");
-        let mut bitmap = Bitmap::new(variant.draw.0, variant.draw.1);
-        let mut parts = Vec::new();
-        let mut score = -frame.penalty;
-        let mut corners = (Vec::new(), Vec::new());
-        let before = stages
-            .into_iter()
-            .zip(placed)
-            .enumerate()
-            .filter_map(|(i, (j, r))| Some((j?, if i == 0 { Form::Coda } else { Form::Vowel }, r?)));
-        for (jamo, form, r) in before.chain([(onset, onset_form(project, stages), onset_box)]) {
-            let piece = pieces.get(jamo, form, r.w, r.h);
-            let drawn = piece.bitmap().ok_or_else(|| fail(format!("`{jamo}` does not fit {}x{}", r.w, r.h)))?;
-            bitmap.blit(drawn, r.x, r.y);
-            score -= piece.cost();
-            if piece.replaced.is_none() {
-                let best = &piece.candidates[0];
-                corners.0.extend(best.top_left.iter().map(|p| (p.0 + r.x, p.1 + r.y)));
-                corners.1.extend(best.bottom_left.iter().map(|p| (p.0 + r.x, p.1 + r.y)));
-            }
-            parts.push((r, piece));
-        }
-        if variant.iyagi_corner {
-            for (x, y) in corners.0 {
-                if x >= 1 && (x < 2 || !bitmap.get(x - 2, y)) {
-                    bitmap.set(x - 1, y);
-                }
-            }
-            for (x, y) in corners.1 {
-                bitmap.clear(x, y);
-            }
-        }
+        let Composed { mut bitmap, parts } = compose(&mut pieces, onset, stages, frame.frame).map_err(|at| {
+            let (jamo, r) = at.expect("a chosen frame has boxes");
+            fail(format!("`{jamo}` does not fit {}x{}", r.w, r.h))
+        })?;
+        let score = -frame.penalty - parts.iter().map(|(_, p)| p.cost()).sum::<f64>();
         let replaced = project
             .overrides
             .iter()
