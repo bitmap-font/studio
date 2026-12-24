@@ -81,11 +81,36 @@ pub struct Weights {
 
 impl Default for Weights {
     fn default() -> Self {
-        Weights { proportion: 4.0, squeeze: 1.0, straddle: 1.6, thin: 2.2, drop: 3.0, merge: 3.5, shorten: 0.3, relief: 0.6, hidden: 1.5, blot: 2.0, broken: 4.0, distinct: 4.0 }
+        Weights {
+            proportion: 4.0,
+            squeeze: 1.0,
+            straddle: 1.6,
+            thin: 2.2,
+            drop: 3.0,
+            merge: 3.5,
+            shorten: 0.3,
+            relief: 0.6,
+            hidden: 1.5,
+            blot: 2.0,
+            broken: 4.0,
+            distinct: 4.0,
+        }
     }
 }
 
-pub const TERMS: [&str; 11] = ["proportion", "squeeze", "straddle", "thin", "drop", "merge", "shorten", "hidden", "blot", "broken", "distinct"];
+pub const TERMS: [&str; 11] = [
+    "proportion",
+    "squeeze",
+    "straddle",
+    "thin",
+    "drop",
+    "merge",
+    "shorten",
+    "hidden",
+    "blot",
+    "broken",
+    "distinct",
+];
 const PROPORTION: usize = 0;
 const SQUEEZE: usize = 1;
 const STRADDLE: usize = 2;
@@ -125,12 +150,17 @@ struct Seg {
     ellipse: Option<usize>,
 }
 
+/// A point as indexes into the distinct x and y coordinates.
+type Vertex = (usize, usize);
+/// (segment, tail end on a vertical stroke, foot on a horizontal one)
+type Hook = (usize, Vertex, Vertex);
+
 struct Skeleton {
     u: Vec<f64>,
     v: Vec<f64>,
     segs: Vec<Seg>,
     /// hooks: (segment, tail end vertex on a vertical, foot vertex on a horizontal)
-    hooks: Vec<(usize, (usize, usize), (usize, usize))>,
+    hooks: Vec<Hook>,
 }
 
 fn axis(values: impl Iterator<Item = f64>) -> Vec<f64> {
@@ -154,7 +184,11 @@ fn skeleton(shape: &Shape) -> Skeleton {
     let mut segs = Vec::new();
     for (i, stroke) in shape.strokes.iter().enumerate() {
         match *stroke {
-            Stroke::Segment(a, b) => segs.push(Seg { a: id(a), b: id(b), ellipse: None }),
+            Stroke::Segment(a, b) => segs.push(Seg {
+                a: id(a),
+                b: id(b),
+                ellipse: None,
+            }),
             Stroke::Ellipse(a, b) => {
                 let ((x0, y0), (x1, y1)) = (id(a), id(b));
                 for (p, q) in [((x0, y0), (x1, y0)), ((x0, y1), (x1, y1)), ((x0, y0), (x0, y1)), ((x1, y0), (x1, y1))] {
@@ -168,16 +202,19 @@ fn skeleton(shape: &Shape) -> Skeleton {
         if s.a.0 == s.b.0 || s.a.1 == s.b.1 {
             continue;
         }
-        let on = |p: (usize, usize), vertical: bool| {
-            segs.iter().any(|o| (o.a == p || o.b == p) && if vertical { o.a.0 == o.b.0 } else { o.a.1 == o.b.1 })
-        };
+        let on = |p: (usize, usize), vertical: bool| segs.iter().any(|o| (o.a == p || o.b == p) && if vertical { o.a.0 == o.b.0 } else { o.a.1 == o.b.1 });
         for (tail, foot) in [(s.a, s.b), (s.b, s.a)] {
             if on(tail, true) && on(foot, false) && ys[foot.1] > ys[tail.1] {
                 hooks.push((i, tail, foot));
             }
         }
     }
-    Skeleton { u: norm(&xs), v: norm(&ys), segs, hooks }
+    Skeleton {
+        u: norm(&xs),
+        v: norm(&ys),
+        segs,
+        hooks,
+    }
 }
 
 /// Non-decreasing positions with the first at 0 and the last at `max`, each near its proportional place.
@@ -234,7 +271,9 @@ fn line_pixels(a: (isize, isize), b: (isize, isize)) -> Vec<(isize, isize)> {
     if n == 0 {
         return vec![a];
     }
-    (0..=n).map(|i| (a.0 + (2 * dx * i + n).div_euclid(2 * n), a.1 + (2 * dy * i + n).div_euclid(2 * n))).collect()
+    (0..=n)
+        .map(|i| (a.0 + (2 * dx * i + n).div_euclid(2 * n), a.1 + (2 * dy * i + n).div_euclid(2 * n)))
+        .collect()
 }
 
 fn components(b: &Bitmap) -> usize {
@@ -375,7 +414,14 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                 for shorten in [false, true] {
                     let mut terms = [0.0; TERMS.len()];
                     // a straddled bar sits halfway between its two rows
-                    let centre = |i: usize| y[i] as f64 + if lines.iter().zip(choice).any(|(&l, &c)| l == i && c == Line::Straddle) { pen.ty as f64 - 0.5 } else { 0.0 };
+                    let centre = |i: usize| {
+                        y[i] as f64
+                            + if lines.iter().zip(choice).any(|(&l, &c)| l == i && c == Line::Straddle) {
+                                pen.ty as f64 - 0.5
+                            } else {
+                                0.0
+                            }
+                    };
                     terms[PROPORTION] = xprop + w.proportion * proportion(&sk.v, &(0..y.len()).map(centre).collect::<Vec<_>>(), my);
                     terms[SQUEEZE] = *xsqueeze;
                     terms[MERGE] = *xmerge;
@@ -499,7 +545,11 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                             let (mut x0, mut x1) = (x[l.0], x[r.0] + pen.tx);
                             for &(si, right) in &short {
                                 if si == this_bar && x1 - x0 > pen.tx {
-                                    if right { x1 -= 1 } else { x0 += 1 }
+                                    if right {
+                                        x1 -= 1
+                                    } else {
+                                        x0 += 1
+                                    }
                                 }
                             }
                             let (ry, t) = row(l);
@@ -532,7 +582,11 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                             continue;
                         }
                         let l = if s.a.0 < s.b.0 { s.a } else { s.b };
-                        let touching = |down: bool| sk.segs.iter().any(|o| o.a.0 == o.b.0 && (o.a == l || o.b == l) && if down { yr(o).1 > l.1 } else { yr(o).0 < l.1 });
+                        let touching = |down: bool| {
+                            sk.segs
+                                .iter()
+                                .any(|o| o.a.0 == o.b.0 && (o.a == l || o.b == l) && if down { yr(o).1 > l.1 } else { yr(o).0 < l.1 })
+                        };
                         if s.ellipse.is_none() {
                             if touching(true) && !touching(false) {
                                 top_left.push((x[l.0], row(l).0));
@@ -549,7 +603,7 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                         let own: Vec<&Seg> = sk.segs.iter().filter(|s| s.ellipse == Some(i)).collect();
                         let (x0, x1) = (x[own[2].a.0], x[own[3].a.0] + pen.tx);
                         let (y0, y1) = (y[own[0].a.1], y[own[1].a.1] + pen.ty);
-                        if x1 - x0 >= 2 * pen.tx + 1 && y1 - y0 >= 2 * pen.ty + 1 {
+                        if x1 - x0 > 2 * pen.tx && y1 - y0 > 2 * pen.ty {
                             for dy in 0..pen.ty {
                                 for dx in 0..pen.tx {
                                     for (cx, cy) in [(x0 + dx, y0 + dy), (x1 - 1 - dx, y0 + dy), (x0 + dx, y1 - 1 - dy), (x1 - 1 - dx, y1 - 1 - dy)] {
@@ -573,9 +627,8 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                         let col = x[top.0];
                         let covered = |py: usize| (col..col + pen.tx).all(|px| bars.get(px, py));
                         // an end that sticks out past the bars is part of the letter (the ears of ㅂ)
-                        let stub = |end: (usize, usize), py: usize| {
-                            !horizontal.iter().any(|h| touches(end, h)) && horizontal.iter().any(|h| touches((end.0, h.a.1), v)) && covered(py)
-                        };
+                        let stub =
+                            |end: (usize, usize), py: usize| !horizontal.iter().any(|h| touches(end, h)) && horizontal.iter().any(|h| touches((end.0, h.a.1), v)) && covered(py);
                         if (y0..y1).all(covered) || y1 > y0 && (stub(top, y0) || stub(bottom, y1 - 1)) {
                             terms[HIDDEN] += w.hidden;
                         }
@@ -601,7 +654,20 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                     }
                     let how = describe(x, y, &lines, choice, !short.is_empty());
                     let at = found.partition_point(|f| f.0.cost <= cost);
-                    found.insert(at, (Candidate { bitmap, terms, cost, how, top_left, bottom_left }, y.clone()));
+                    found.insert(
+                        at,
+                        (
+                            Candidate {
+                                bitmap,
+                                terms,
+                                cost,
+                                how,
+                                top_left,
+                                bottom_left,
+                            },
+                            y.clone(),
+                        ),
+                    );
                     found.truncate(keep);
                 }
             }

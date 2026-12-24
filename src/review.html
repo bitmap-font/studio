@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<title>Bitkodi review</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 0; display: grid; grid-template-columns: 1fr 460px; height: 100vh; }
+  main, aside { overflow: auto; padding: 12px; }
+  aside { border-left: 1px solid #ccc; }
+  header > * { margin-right: 8px; }
+  #errors { background: #fee; color: #900; padding: 8px; white-space: pre-wrap; font-family: monospace; }
+  #errors:empty { display: none; }
+  .grid { display: flex; flex-wrap: wrap; gap: 10px; }
+  .cell { border: 1px solid #ddd; padding: 4px; cursor: pointer; text-align: center; font: inherit; background: none; }
+  .cell.changed { border-color: #c60; }
+  canvas { image-rendering: pixelated; margin: 0 3px; vertical-align: top; }
+  pre { line-height: 1; margin: 4px 0; }
+  .lost { color: #666; border-top: 1px dotted #ccc; }
+  h3 { margin-bottom: 4px; }
+  .same { word-break: break-all; }
+</style>
+<main>
+  <header>
+    <label>갈래 <select id="variant"></select></label>
+    <label><input type="radio" name="view" value="changed" checked> 바뀐 음절</label>
+    <label><input type="radio" name="view" value="low"> 점수 낮은 순</label>
+    <label><input type="radio" name="view" value="text"> 문장</label>
+    <input id="text" placeholder="비교할 문장" value="다람쥐 헌 쳇바퀴에 타고파" size="30">
+    <span id="status"></span>
+  </header>
+  <div id="errors"></div>
+  <div id="list" class="grid"></div>
+</main>
+<aside id="detail">글자를 누르면 쓴 조각과 점수가 보입니다.</aside>
+<script>
+const $ = (id) => document.getElementById(id);
+let selected = null;
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+function draw(rows, scale) {
+  const c = document.createElement("canvas");
+  c.width = rows[0].length * scale;
+  c.height = rows.length * scale;
+  const g = c.getContext("2d");
+  g.fillStyle = "#f4f4f4";
+  g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = "#111";
+  rows.forEach((row, y) => [...row].forEach((p, x) => p === "#" && g.fillRect(x * scale, y * scale, scale, scale)));
+  return c;
+}
+
+function cell(glyph) {
+  if (!glyph.after) return el("span", glyph.c, "cell");
+  const differs = glyph.before.join() !== glyph.after.join();
+  const b = el("button", undefined, differs ? "cell changed" : "cell");
+  if (differs) b.append(draw(glyph.before, 4), "→");
+  b.append(draw(glyph.after, 4), el("div", `${glyph.c} ${glyph.score.toFixed(1)}`));
+  b.onclick = () => { selected = glyph.c; show(); };
+  return b;
+}
+
+async function get(path, params) {
+  const query = new URLSearchParams({ v: $("variant").value, ...params });
+  const r = await fetch(`${path}?${query}`);
+  if (!r.ok) throw new Error(`${path}: ${r.status}`);
+  return r.json();
+}
+
+function diagnostics(list) {
+  $("errors").textContent = list.map((d) => `${d.file}:${d.line}: ${d.warning ? "warning" : "error"}: ${d.message}`).join("\n");
+}
+
+async function refresh() {
+  const view = document.querySelector("[name=view]:checked").value;
+  const state = await get("/api/state");
+  if (!$("variant").options.length) $("variant").append(...state.variants.map((v) => new Option(v, v)));
+  diagnostics(state.diags);
+  let glyphs = state.changed;
+  if (view === "low") glyphs = (await get("/api/low")).glyphs;
+  if (view === "text") glyphs = (await get("/api/text", { t: $("text").value })).glyphs;
+  $("list").replaceChildren(...glyphs.map(cell));
+  $("status").textContent = `#${state.version} · 바뀐 음절 ${state.changedTotal}` + (state.changedTotal > 300 ? " (300개 표시)" : "") + ` · 다시 만들기 ${state.rebuildMs}ms`;
+  if (selected) await show();
+}
+
+async function show() {
+  const g = await get("/api/glyph", { c: selected });
+  const out = [el("h2", `${g.c}  점수 ${g.score.toFixed(2)}`), draw(g.before, 10), "→", draw(g.after, 10)];
+  if (g.override) out.push(el("div", `음절 override: ${g.override}`));
+  out.push(el("h3", "틀"), el("div", `${g.frame.chosen} · 감점 ${g.frame.penalty.toFixed(2)} · 초성 19자 합 ${g.frame.total.toFixed(1)}`));
+  g.frame.others.forEach((o) => out.push(el("div", `탈락 ${o.total.toFixed(1)} ${o.frame}`, "lost")));
+  for (const p of g.parts) {
+    out.push(el("h3", `${p.jamo} (${p.form}) ${p.width}×${p.height} @ ${p.at}`), el("div", p.sources.join(", ")));
+    if (p.override) out.push(el("div", "조각 override:"), draw(p.override, 8));
+    p.candidates.forEach((c, i) => {
+      const box = el("div", undefined, i ? "lost" : "");
+      const terms = Object.entries(c.terms).filter(([, v]) => v).map(([k, v]) => `${k} ${v.toFixed(2)}`).join(", ");
+      box.append(draw(c.bitmap, 6), ` ${i ? "탈락" : "선택"} 감점 ${c.cost.toFixed(2)} [${terms}]`, el("div", c.how));
+      if (c.rejected) box.append(el("div", `탈락 이유: ${c.rejected}`));
+      out.push(box);
+    });
+    out.push(el("div", `같은 조각을 쓰는 음절 ${p.sameCount}`), el("div", p.same + (p.sameCount > 400 ? "…" : ""), "same"));
+  }
+  $("detail").replaceChildren(...out);
+}
+
+const report = (e) => { $("status").textContent = String(e); };
+for (const input of document.querySelectorAll("select, [name=view]")) input.onchange = () => refresh().catch(report);
+$("text").oninput = () => { document.querySelector("[value=text]").checked = true; refresh().catch(report); };
+const events = new EventSource("/events");
+events.onmessage = () => refresh().catch(report);
+events.onerror = () => { $("status").textContent = "서버 연결이 끊어졌습니다"; };
+</script>
+</html>

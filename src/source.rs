@@ -12,10 +12,18 @@ pub struct Diag {
 
 impl Diag {
     pub fn error(file: &str, line: usize, message: impl Into<String>) -> Self {
-        Diag { file: file.into(), line, message: message.into(), warning: false }
+        Diag {
+            file: file.into(),
+            line,
+            message: message.into(),
+            warning: false,
+        }
     }
     pub fn warning(file: &str, line: usize, message: impl Into<String>) -> Self {
-        Diag { warning: true, ..Self::error(file, line, message) }
+        Diag {
+            warning: true,
+            ..Self::error(file, line, message)
+        }
     }
 }
 
@@ -74,7 +82,9 @@ pub fn parse(file: &str, text: &str) -> Result<(Shape, Vec<Diag>), Diag> {
                 "rest" => {
                     let inner = value.strip_prefix('[').and_then(|v| v.strip_suffix(']'));
                     let list: Option<Vec<f64>> = inner.and_then(|v| v.split(',').map(number).collect());
-                    let list: [f64; 4] = list.and_then(|v| v.try_into().ok()).ok_or_else(|| err(n, format!("rest must be `[x, y, w, h]`, got `{value}`")))?;
+                    let list: [f64; 4] = list
+                        .and_then(|v| v.try_into().ok())
+                        .ok_or_else(|| err(n, format!("rest must be `[x, y, w, h]`, got `{value}`")))?;
                     rest = Some((list, n));
                 }
                 other => return Err(err(n, format!("unknown header key `{other}`"))),
@@ -97,7 +107,11 @@ pub fn parse(file: &str, text: &str) -> Result<(Shape, Vec<Diag>), Diag> {
             Ok((x, y))
         };
         if let Some(rest) = line.strip_prefix("path ") {
-            let d = rest.trim().strip_prefix("d=\"").and_then(|v| v.strip_suffix('"')).ok_or_else(|| err(n, "path must be `path d=\"...\"`".into()))?;
+            let d = rest
+                .trim()
+                .strip_prefix("d=\"")
+                .and_then(|v| v.strip_suffix('"'))
+                .ok_or_else(|| err(n, "path must be `path d=\"...\"`".into()))?;
             let mut spaced = String::new();
             for c in d.chars() {
                 if c.is_ascii_alphabetic() {
@@ -184,9 +198,21 @@ pub fn parse(file: &str, text: &str) -> Result<(Shape, Vec<Diag>), Diag> {
         for pair in list.windows(2) {
             if pair[1].0 - pair[0].0 < size * 0.02 {
                 let line = pair[0].1.max(pair[1].1);
-                warnings.push(Diag::warning(file, line, format!("nearly equal {name} coordinates {} and {}; equal values are one stroke line", pair[0].0, pair[1].0)));
+                warnings.push(Diag::warning(
+                    file,
+                    line,
+                    format!("nearly equal {name} coordinates {} and {}; equal values are one stroke line", pair[0].0, pair[1].0),
+                ));
             }
         }
     }
-    Ok((Shape { width, height, rest: rest.map(|r| r.0), strokes }, warnings))
+    Ok((
+        Shape {
+            width,
+            height,
+            rest: rest.map(|r| r.0),
+            strokes,
+        },
+        warnings,
+    ))
 }

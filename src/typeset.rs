@@ -3,8 +3,8 @@
 //! Each part takes what the parts before it left over. A frame (the split sizes) is chosen once per
 //! vowel and coda, by the summed score of all 19 onsets, so syllables sharing a frame line up.
 
-use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::hash_map::{DefaultHasher, Entry};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
@@ -19,11 +19,14 @@ const BALANCE: f64 = 1.5;
 /// cost of a part that has no room for its strokes
 const UNFIT: f64 = 100.0;
 
+/// source hash, box width, box height, pen, neighbour
+type RenderKey = (u64, usize, usize, Pen, Neighbor);
+
 /// Engine results survive reloads, so only edited sources are degraded again.
 #[derive(Default)]
 pub struct Cache {
     pub weights: Weights,
-    made: Mutex<HashMap<(u64, usize, usize, Pen, Neighbor), Arc<Vec<Candidate>>>>,
+    made: Mutex<HashMap<RenderKey, Arc<Vec<Candidate>>>>,
 }
 
 impl Cache {
@@ -118,40 +121,68 @@ pub struct Pieces<'a> {
     variant: &'a Variant,
     cache: &'a Cache,
     made: HashMap<(char, Form, usize, usize), Arc<Piece>>,
+    /// penalty of all 19 onsets in one box
+    onset_sums: HashMap<(Form, usize, usize), f64>,
 }
 
 impl<'a> Pieces<'a> {
     pub fn new(project: &'a Project, variant: &'a Variant, cache: &'a Cache) -> Self {
-        Pieces { project, variant, cache, made: HashMap::new() }
+        Pieces {
+            project,
+            variant,
+            cache,
+            made: HashMap::new(),
+            onset_sums: HashMap::new(),
+        }
     }
 
-    /// Engine candidates for a single (not clustered) jamo, penalised when they read as another one.
+    /// Engine candidates for a single (not clustered) jamo.
     fn single(&self, jamo: char, form: Form, w: usize, h: usize) -> Vec<Candidate> {
-        let pen = self.variant.pen;
         let own = source(self.project, jamo, form);
-        let mut list = self.cache.render(own, w, h, pen, form.neighbor()).as_ref().clone();
-        let weights = self.cache.weights;
-        let lossless = |c: &Candidate| ["drop", "merge"].iter().all(|t| c.terms[TERMS.iter().position(|n| n == t).unwrap()] == 0.0);
-        // only a sacrificed stroke can turn one consonant into another
-        if form != Form::Vowel && list.iter().any(|c| !lossless(c)) {
-            let others: Vec<Bitmap> = ONSETS
+        self.cache.render(own, w, h, self.variant.pen, form.neighbor()).as_ref().clone()
+    }
+
+    fn candidates(&self, jamo: char, form: Form, w: usize, h: usize) -> Vec<Candidate> {
+        match self.project.cluster.get(&jamo) {
+            Some(&parts) => self.cluster(parts, form, w, h),
+            None => self.single(jamo, form, w, h),
+        }
+    }
+
+    /// Every jamo that can stand where `jamo` does, in the same box. The least distorted picks its
+    /// bitmap first; a later one pays for reading the same as an earlier one.
+    fn group(&mut self, jamo: char, form: Form, w: usize, h: usize) {
+        let simple = |horizontal: bool| {
+            VOWELS
                 .iter()
-                .chain(&CODAS)
-                .filter(|c| **c != jamo && !self.project.cluster.contains_key(c))
-                .filter_map(|c| {
-                    let best = self.cache.render(source(self.project, *c, form), w, h, pen, form.neighbor());
-                    best.first().filter(|b| lossless(b)).map(|b| b.bitmap.clone())
-                })
-                .collect();
+                .copied()
+                .filter(|v| !self.project.compound.contains_key(v) && HORIZONTAL.contains(v) == horizontal)
+                .collect::<Vec<_>>()
+        };
+        let peers: Vec<char> = match form {
+            Form::Side | Form::Below => ONSETS.to_vec(),
+            Form::Coda => CODAS.to_vec(),
+            Form::Vowel => simple(HORIZONTAL.contains(&jamo)),
+        };
+        let weight = self.cache.weights.distinct;
+        let mut lists: Vec<(char, Vec<Candidate>)> = peers.iter().map(|&p| (p, self.candidates(p, form, w, h))).collect();
+        // stable: equally good jamo keep their dictionary order
+        lists.sort_by(|a, b| a.1.first().map_or(UNFIT, |c| c.cost).total_cmp(&b.1.first().map_or(UNFIT, |c| c.cost)));
+        let mut taken: HashSet<Bitmap> = HashSet::new();
+        for (peer, mut list) in lists {
             for c in &mut list {
-                if !lossless(c) && others.contains(&c.bitmap) {
-                    c.terms[DISTINCT] = weights.distinct;
-                    c.cost += weights.distinct;
+                if taken.contains(&c.bitmap) {
+                    c.terms[DISTINCT] = weight;
+                    c.cost += weight;
                 }
             }
             list.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+            if let Some(best) = list.first() {
+                taken.insert(best.bitmap.clone());
+            }
+            let piece = self.piece(peer, form, w, h, list);
+            self.made.insert((peer, form, w, h), piece);
         }
-        list
     }
 
     /// Two consonants side by side, trying every split of the width.
@@ -190,14 +221,23 @@ impl<'a> Pieces<'a> {
         out
     }
 
-    pub fn get(&mut self, jamo: char, form: Form, w: usize, h: usize) -> Arc<Piece> {
-        if let Some(p) = self.made.get(&(jamo, form, w, h)) {
-            return p.clone();
+    fn onset_sum(&mut self, form: Form, w: usize, h: usize) -> f64 {
+        if let Some(&sum) = self.onset_sums.get(&(form, w, h)) {
+            return sum;
         }
-        let candidates = match self.project.cluster.get(&jamo) {
-            Some(&parts) => self.cluster(parts, form, w, h),
-            None => self.single(jamo, form, w, h),
-        };
+        let sum = ONSETS.iter().map(|&o| self.get(o, form, w, h).cost()).sum();
+        self.onset_sums.insert((form, w, h), sum);
+        sum
+    }
+
+    pub fn get(&mut self, jamo: char, form: Form, w: usize, h: usize) -> Arc<Piece> {
+        if !self.made.contains_key(&(jamo, form, w, h)) {
+            self.group(jamo, form, w, h);
+        }
+        self.made[&(jamo, form, w, h)].clone()
+    }
+
+    fn piece(&self, jamo: char, form: Form, w: usize, h: usize, candidates: Vec<Candidate>) -> Arc<Piece> {
         let role = if form == Form::Coda { "coda" } else { "onset" };
         let replaced = self
             .project
@@ -205,16 +245,25 @@ impl<'a> Pieces<'a> {
             .iter()
             .filter(|o| o.variant.as_ref().is_none_or(|v| *v == self.variant.id))
             .filter(|o| match &o.target {
-                Target::Piece { jamo: j, role: r, width, height, form: f } => {
-                    (*j, r.as_str(), *width, *height) == (jamo, role, w, h) && form != Form::Vowel && f.as_ref().is_none_or(|f| f == form.name())
-                }
+                Target::Piece {
+                    jamo: j,
+                    role: r,
+                    width,
+                    height,
+                    form: f,
+                } => (*j, r.as_str(), *width, *height) == (jamo, role, w, h) && form != Form::Vowel && f.as_ref().is_none_or(|f| f == form.name()),
                 Target::Syllable(_) => false,
             })
             .max_by_key(|o| o.narrowness())
             .map(|o| (o.bitmap.clone(), o.file.clone(), o.line));
-        let piece = Arc::new(Piece { jamo, form, width: w, height: h, candidates, replaced });
-        self.made.insert((jamo, form, w, h), piece.clone());
-        piece
+        Arc::new(Piece {
+            jamo,
+            form,
+            width: w,
+            height: h,
+            candidates,
+            replaced,
+        })
     }
 }
 
@@ -263,7 +312,9 @@ impl Project {
     }
     fn rest(&self, jamo: char) -> Option<[f64; 4]> {
         let j = &self.jamo[&jamo.to_string()];
-        j.shape.rest.map(|[x, y, w, h]| [x / j.shape.width, y / j.shape.height, w / j.shape.width, h / j.shape.height])
+        j.shape
+            .rest
+            .map(|[x, y, w, h]| [x / j.shape.width, y / j.shape.height, w / j.shape.width, h / j.shape.height])
     }
 }
 
@@ -282,7 +333,12 @@ fn boxes(project: &Project, variant: &Variant, slots: &Slots, coda: Option<char>
         Some(c) => {
             let cluster_first = project.cluster.get(&c).map_or(c, |p| p.0);
             let left = if side > 0 { side } else { inset(project.rest(cluster_first).map_or(0.0, |r| r[0])) };
-            let b = Rect { x: left, y: height.checked_sub(f.coda_h)?, w: width.checked_sub(left + side)?, h: f.coda_h };
+            let b = Rect {
+                x: left,
+                y: height.checked_sub(f.coda_h)?,
+                w: width.checked_sub(left + side)?,
+                h: f.coda_h,
+            };
             rest.h = rest.h.checked_sub(f.coda_h + f.coda_gap)?;
             Some(b)
         }
@@ -291,7 +347,12 @@ fn boxes(project: &Project, variant: &Variant, slots: &Slots, coda: Option<char>
     let vert_box = match slots.vert {
         Some(_) => {
             rest.w = rest.w.checked_sub(f.vert_w + f.vert_gap)?;
-            Some(Rect { x: width - f.vert_w, y: rest.y, w: f.vert_w, h: rest.h })
+            Some(Rect {
+                x: width - f.vert_w,
+                y: rest.y,
+                w: f.vert_w,
+                h: rest.h,
+            })
         }
         None => None,
     };
@@ -367,7 +428,14 @@ fn choose_frame(pieces: &mut Pieces, vowel: char, coda: Option<char>) -> Option<
                 for vert_gap in gaps(slots.vert.is_some()) {
                     for horz_h in range(slots.horz.is_some(), slots.horz, 3, height, pen.ty, big + 1) {
                         for horz_gap in gaps(slots.horz.is_some()) {
-                            let frame = Frame { coda_h, coda_gap, vert_w, vert_gap, horz_h, horz_gap };
+                            let frame = Frame {
+                                coda_h,
+                                coda_gap,
+                                vert_w,
+                                vert_gap,
+                                horz_h,
+                                horz_gap,
+                            };
                             let Some(boxes) = boxes(project, variant, &slots, coda, frame) else { continue };
                             let mut penalty = frame_penalty(project, pieces.cache.weights, variant, &slots, coda, frame);
                             if coda.is_some() {
@@ -381,7 +449,7 @@ fn choose_frame(pieces: &mut Pieces, vowel: char, coda: Option<char>) -> Option<
                                 }
                             }
                             let onset = boxes[3].unwrap();
-                            let onsets: f64 = ONSETS.iter().map(|&o| pieces.get(o, form, onset.w, onset.h).cost()).sum();
+                            let onsets = pieces.onset_sum(form, onset.w, onset.h);
                             all.push((frame, penalty, onsets + ONSETS.len() as f64 * shared));
                         }
                     }
@@ -392,7 +460,12 @@ fn choose_frame(pieces: &mut Pieces, vowel: char, coda: Option<char>) -> Option<
     // ties keep the enumeration order: wider gaps before narrower, smaller parts before larger
     all.sort_by(|a, b| a.2.total_cmp(&b.2));
     let (frame, penalty, total) = *all.first()?;
-    Some(FrameChoice { frame, penalty, total, others: all.iter().skip(1).take(4).map(|a| (a.0, a.2)).collect() })
+    Some(FrameChoice {
+        frame,
+        penalty,
+        total,
+        others: all.iter().skip(1).take(4).map(|a| (a.0, a.2)).collect(),
+    })
 }
 
 #[derive(Debug)]
@@ -416,7 +489,7 @@ pub struct Font {
 
 pub fn decompose(c: char) -> (char, char, Option<char>) {
     let i = c as usize - 0xAC00;
-    (ONSETS[i / 588], VOWELS[i / 28 % 21], (i % 28 > 0).then(|| CODAS[i % 28 - 1]))
+    (ONSETS[i / 588], VOWELS[i / 28 % 21], (!i.is_multiple_of(28)).then(|| CODAS[i % 28 - 1]))
 }
 
 pub fn syllables() -> impl Iterator<Item = char> {
@@ -430,12 +503,20 @@ fn typeset_variant(project: &Project, variant: &Variant, cache: &Cache) -> Resul
     for c in syllables() {
         let (onset, vowel, coda) = decompose(c);
         let slots = project.slots(vowel);
-        let fail = |what: String| Diag::error(&project.jamo[&onset.to_string()].file, 1, format!("cannot compose `{c}` in variant `{}`: {what}", variant.id));
-        if !frames.contains_key(&(vowel, coda)) {
-            let choice = choose_frame(&mut pieces, vowel, coda).ok_or_else(|| fail("no frame fits the drawing area".into()))?;
-            frames.insert((vowel, coda), Arc::new(choice));
-        }
-        let frame = frames[&(vowel, coda)].clone();
+        let fail = |what: String| {
+            Diag::error(
+                &project.jamo[&onset.to_string()].file,
+                1,
+                format!("cannot compose `{c}` in variant `{}`: {what}", variant.id),
+            )
+        };
+        let frame = match frames.entry((vowel, coda)) {
+            Entry::Occupied(e) => e.get().clone(),
+            Entry::Vacant(e) => {
+                let choice = choose_frame(&mut pieces, vowel, coda).ok_or_else(|| fail("no frame fits the drawing area".into()))?;
+                e.insert(Arc::new(choice)).clone()
+            }
+        };
         let places = boxes(project, variant, &slots, coda, frame.frame).expect("a chosen frame has boxes");
         let mut bitmap = Bitmap::new(variant.draw.0, variant.draw.1);
         let mut parts = Vec::new();
@@ -474,7 +555,14 @@ fn typeset_variant(project: &Project, variant: &Variant, cache: &Cache) -> Resul
             bitmap = Bitmap::new(variant.draw.0, variant.draw.1);
             bitmap.blit(&o.bitmap, 0, 0);
         }
-        glyphs.push(Glyph { char: c, bitmap, parts, frame, score, replaced: replaced.map(|o| (o.file.clone(), o.line)) });
+        glyphs.push(Glyph {
+            char: c,
+            bitmap,
+            parts,
+            frame,
+            score,
+            replaced: replaced.map(|o| (o.file.clone(), o.line)),
+        });
     }
     Ok(Font { variant: variant.clone(), glyphs })
 }

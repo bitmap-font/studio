@@ -10,7 +10,13 @@ use crate::source::Diag;
 pub enum Target {
     Syllable(char),
     /// role is `onset` or `coda`; form is `side`, `below` or `coda`
-    Piece { jamo: char, role: String, width: usize, height: usize, form: Option<String> },
+    Piece {
+        jamo: char,
+        role: String,
+        width: usize,
+        height: usize,
+        form: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -38,9 +44,16 @@ pub fn conflicts(list: &[Override]) -> Vec<Diag> {
             let same_variant = a.variant.is_none() || b.variant.is_none() || a.variant == b.variant;
             let same_target = match (&a.target, &b.target) {
                 (Target::Syllable(x), Target::Syllable(y)) => x == y,
-                (Target::Piece { jamo: j, role: r, width: w, height: h, form: f }, Target::Piece { jamo, role, width, height, form }) => {
-                    (j, r, w, h) == (jamo, role, width, height) && (f.is_none() || form.is_none() || f == form)
-                }
+                (
+                    Target::Piece {
+                        jamo: j,
+                        role: r,
+                        width: w,
+                        height: h,
+                        form: f,
+                    },
+                    Target::Piece { jamo, role, width, height, form },
+                ) => (j, r, w, h) == (jamo, role, width, height) && (f.is_none() || form.is_none() || f == form),
                 _ => false,
             };
             if same_variant && same_target && a.narrowness() == b.narrowness() {
@@ -71,7 +84,13 @@ fn label(text: &str) -> Option<(Target, Option<String>)> {
                 [f @ ("side" | "below" | "coda")] => Some(f.to_string()),
                 _ => return None,
             };
-            Target::Piece { jamo: single(jamo)?, role: role.to_string(), width: w.parse().ok()?, height: h.parse().ok()?, form }
+            Target::Piece {
+                jamo: single(jamo)?,
+                role: role.to_string(),
+                width: w.parse().ok()?,
+                height: h.parse().ok()?,
+                form,
+            }
         }
         _ => return None,
     };
@@ -112,17 +131,29 @@ pub fn parse(file: &str, text: &str) -> Result<Vec<Override>, Diag> {
             for (target, variant, line) in labels.drain(..) {
                 if let Target::Piece { width: w, height: h, .. } = target {
                     if (w, h) != (bitmap.width, bitmap.height()) {
-                        return Err(Diag::error(file, line, format!("label says {w}x{h} but the bitmap is {}x{}", bitmap.width, bitmap.height())));
+                        return Err(Diag::error(
+                            file,
+                            line,
+                            format!("label says {w}x{h} but the bitmap is {}x{}", bitmap.width, bitmap.height()),
+                        ));
                     }
                 }
-                out.push(Override { target, variant, bitmap: bitmap.clone(), file: file.to_string(), line });
+                out.push(Override {
+                    target,
+                    variant,
+                    bitmap: bitmap.clone(),
+                    file: file.to_string(),
+                    line,
+                });
             }
             rows.clear();
         }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let name = line.strip_suffix(':').ok_or_else(|| Diag::error(file, n, format!("expected a label ending in `:`, got `{line}`")))?;
+        let name = line
+            .strip_suffix(':')
+            .ok_or_else(|| Diag::error(file, n, format!("expected a label ending in `:`, got `{line}`")))?;
         let (target, variant) = label(name).ok_or_else(|| Diag::error(file, n, format!("unknown override label `{name}`")))?;
         labels.push((target, variant, n));
     }

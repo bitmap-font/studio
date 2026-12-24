@@ -8,9 +8,15 @@ use crate::engine::Pen;
 use crate::overrides::{self, Override};
 use crate::source::{self, Diag, Shape};
 
-pub const ONSETS: [char; 19] = ['ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
-pub const VOWELS: [char; 21] = ['ㅏ', 'ㅐ', 'ㅑ', 'ㅒ', 'ㅓ', 'ㅔ', 'ㅕ', 'ㅖ', 'ㅗ', 'ㅘ', 'ㅙ', 'ㅚ', 'ㅛ', 'ㅜ', 'ㅝ', 'ㅞ', 'ㅟ', 'ㅠ', 'ㅡ', 'ㅢ', 'ㅣ'];
-pub const CODAS: [char; 27] = ['ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ', 'ㅁ', 'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
+pub const ONSETS: [char; 19] = [
+    'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ',
+];
+pub const VOWELS: [char; 21] = [
+    'ㅏ', 'ㅐ', 'ㅑ', 'ㅒ', 'ㅓ', 'ㅔ', 'ㅕ', 'ㅖ', 'ㅗ', 'ㅘ', 'ㅙ', 'ㅚ', 'ㅛ', 'ㅜ', 'ㅝ', 'ㅞ', 'ㅟ', 'ㅠ', 'ㅡ', 'ㅢ', 'ㅣ',
+];
+pub const CODAS: [char; 27] = [
+    'ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ', 'ㅁ', 'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ',
+];
 /// vowels drawn under the onset; the others stand beside it
 pub const HORIZONTAL: [char; 5] = ['ㅗ', 'ㅛ', 'ㅜ', 'ㅠ', 'ㅡ'];
 
@@ -79,7 +85,13 @@ pub fn read_dir(dir: &Path) -> Result<Files, Diag> {
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, Diag> {
     let fail = |m: String| Diag::error(&dir.display().to_string(), 1, m);
-    let out = Command::new("git").arg("-C").arg(dir).args(["-c", "core.quotepath=off"]).args(args).output().map_err(|e| fail(format!("git: {e}")))?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "core.quotepath=off"])
+        .args(args)
+        .output()
+        .map_err(|e| fail(format!("git: {e}")))?;
     if !out.status.success() {
         return Err(fail(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())));
     }
@@ -159,7 +171,18 @@ pub fn load(files: &Files, prefix: &str) -> (Option<Project>, Vec<Diag>) {
                 continue;
             }
             if o.bitmap.width > v.draw.0 || o.bitmap.height() > v.draw.1 {
-                diags.push(Diag::error(&o.file, o.line, format!("{}x{} overflows the {}x{} drawing area of variant `{}`", o.bitmap.width, o.bitmap.height(), v.draw.0, v.draw.1, v.id)));
+                diags.push(Diag::error(
+                    &o.file,
+                    o.line,
+                    format!(
+                        "{}x{} overflows the {}x{} drawing area of variant `{}`",
+                        o.bitmap.width,
+                        o.bitmap.height(),
+                        v.draw.0,
+                        v.draw.1,
+                        v.id
+                    ),
+                ));
             }
         }
         if let Some(id) = &o.variant {
@@ -182,7 +205,12 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
         Diag::error(file, line, e.message().to_string())
     })?;
     let fail = |needle: &str, m: String| Diag::error(file, manifest_line(text, needle), m);
-    let string = |t: &toml::Table, k: &str| t.get(k).and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| fail(k, format!("`{k}` must be a string")));
+    let string = |t: &toml::Table, k: &str| {
+        t.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| fail(k, format!("`{k}` must be a string")))
+    };
     let number = |v: &toml::Value| v.as_integer().and_then(|v| usize::try_from(v).ok());
     let pair = |t: &toml::Table, k: &str| -> Result<(usize, usize), Diag> {
         t.get(k)
@@ -205,7 +233,11 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
             .collect()
     };
     let mut variants = Vec::new();
-    for v in table.get("variant").and_then(|v| v.as_array()).ok_or_else(|| fail("variant", "missing [[variant]]".into()))? {
+    for v in table
+        .get("variant")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| fail("variant", "missing [[variant]]".into()))?
+    {
         let v = v.as_table().ok_or_else(|| fail("variant", "[[variant]] must be a table".into()))?;
         let (cell, draw, stroke) = (pair(v, "cell")?, pair(v, "draw")?, pair(v, "stroke")?);
         let id = string(v, "id")?;
@@ -223,11 +255,26 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
             Some(Some("iyagi")) => true,
             _ => return Err(fail("corner", "`corner` can only be \"iyagi\"".into())),
         };
-        variants.push(Variant { id, name: string(v, "name")?, cell, draw, pen: Pen { tx: stroke.0, ty: stroke.1, gap, min_gap }, iyagi_corner });
+        variants.push(Variant {
+            id,
+            name: string(v, "name")?,
+            cell,
+            draw,
+            pen: Pen {
+                tx: stroke.0,
+                ty: stroke.1,
+                gap,
+                min_gap,
+            },
+            iyagi_corner,
+        });
     }
     Ok(Project {
         name: string(&table, "name")?,
-        timestamp: table.get("timestamp").and_then(|v| v.as_integer()).ok_or_else(|| fail("timestamp", "`timestamp` must be an integer".into()))?,
+        timestamp: table
+            .get("timestamp")
+            .and_then(|v| v.as_integer())
+            .ok_or_else(|| fail("timestamp", "`timestamp` must be an integer".into()))?,
         variants,
         jamo: BTreeMap::new(),
         compound: recipes("compound")?,

@@ -1,0 +1,107 @@
+//! `check` must fail, naming file and line, on broken input and pass on the same input repaired.
+
+mod common;
+
+use std::path::Path;
+
+use bitkodi::check::check_dir;
+use common::{copy_project, run, source_project, Temp};
+
+fn check(dir: &Path) -> (i32, String) {
+    let out = run(&["check", dir.to_str().unwrap()]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    (out.status.code().unwrap(), text)
+}
+
+/// Writes `content` into a fresh copy of the project and runs `check`.
+fn with(file: &str, content: &str) -> (i32, String) {
+    let temp = Temp::new("check");
+    copy_project(&temp.0);
+    std::fs::write(temp.0.join(file), content).unwrap();
+    check(&temp.0)
+}
+
+fn fails(result: (i32, String), at: &str) {
+    assert_eq!(result.0, 1, "{}", result.1);
+    assert!(result.1.contains(at), "expected `{at}` in:\n{}", result.1);
+}
+
+fn passes(result: (i32, String)) {
+    assert_eq!(result.0, 0, "{}", result.1);
+}
+
+const HEADER: &str = "width = 16\nheight = 16\nrest = [2, 0, 14, 9]\n---\n";
+
+#[test]
+fn the_shipped_project_passes() {
+    let (code, text) = check(&source_project());
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("0 warning(s)"), "{text}");
+}
+
+#[test]
+fn broken_source_is_reported_at_its_line() {
+    fails(
+        with("consonant/ㄱ.stroke", &format!("{HEADER}path d=\"M0 0 H16\"\npath d=\"M16 0 Q 3\"\n")),
+        "consonant/ㄱ.stroke:6: error",
+    );
+    passes(with("consonant/ㄱ.stroke", &format!("{HEADER}path d=\"M0 0 H16\"\npath d=\"M16 0 V16\"\n")));
+}
+
+#[test]
+fn a_point_outside_the_canvas_overflows() {
+    fails(with("consonant/ㄱ.stroke", &format!("{HEADER}path d=\"M0 0 H17 V16\"\n")), "consonant/ㄱ.stroke:5: error");
+}
+
+#[test]
+fn an_override_larger_than_the_drawing_area_overflows() {
+    let row = |n: usize| format!("    {}\n", "@".repeat(n));
+    // 7x7 is the drawing area of variant 8, so 8 columns do not fit there
+    fails(with("overrides/a.yaff", &format!("# wide\n가@8:\n{}", row(8))), "overrides/a.yaff:2: error");
+    passes(with("overrides/a.yaff", &format!("가@8:\n{}", row(7))));
+}
+
+#[test]
+fn equally_narrow_overrides_overlap() {
+    fails(with("overrides/a.yaff", "가:\n    @\n\n가:\n    @\n"), "overrides/a.yaff:4: error");
+    // both narrower than "every variant, every context" by one condition, and both can match
+    fails(
+        with("overrides/a.yaff", "ㄱ.onset.5x2@8:\n    @@@@@\n    ....@\n\nㄱ.onset.5x2.side:\n    @@@@@\n    ....@\n"),
+        "overrides/a.yaff:5: error",
+    );
+    passes(with("overrides/a.yaff", "가:\n    @\n\n가@8:\n    @@\n"));
+}
+
+#[test]
+fn a_malformed_override_names_the_row() {
+    fails(with("overrides/a.yaff", "가:\n    @@\n    @x\n"), "overrides/a.yaff:3: error");
+}
+
+#[test]
+fn a_missing_jamo_is_an_error_not_a_missing_glyph() {
+    let temp = Temp::new("check");
+    copy_project(&temp.0);
+    std::fs::remove_file(temp.0.join("consonant/ㅎ.stroke")).unwrap();
+    fails(check(&temp.0), "bitkodi.toml:1: error: no source for jamo `ㅎ`");
+}
+
+#[test]
+fn nearly_equal_coordinates_only_warn() {
+    let result = with("consonant/ㄱ.stroke", &format!("{HEADER}path d=\"M0 0 H16\"\npath d=\"M15.9 0 V16\"\n"));
+    assert!(result.1.contains("consonant/ㄱ.stroke:6: warning"), "{}", result.1);
+    passes(result);
+}
+
+#[test]
+fn the_narrower_override_wins() {
+    let temp = Temp::new("override");
+    copy_project(&temp.0);
+    std::fs::write(temp.0.join("overrides/a.yaff"), "가:\n    @.\n\n가@16:\n    .@\n").unwrap();
+    let checked = check_dir(&temp.0, &Default::default());
+    let (_, fonts) = checked.result.unwrap();
+    for font in fonts {
+        // 가 is the first syllable; bit x is column x
+        let expected = if font.variant.id == "16" { 0b10 } else { 0b01 };
+        assert_eq!(font.glyphs[0].bitmap.rows[0], expected, "variant {}", font.variant.id);
+    }
+}

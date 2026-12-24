@@ -30,7 +30,12 @@ fn entries() -> Vec<Entry> {
                     other => panic!("unknown context {other}"),
                 })
                 .collect();
-            Entry { jamo: f[0].chars().next().unwrap(), height: f[2].parse().unwrap(), rows: f[3].into(), contexts }
+            Entry {
+                jamo: f[0].chars().next().unwrap(),
+                height: f[2].parse().unwrap(),
+                rows: f[3].into(),
+                contexts,
+            }
         })
         .collect()
 }
@@ -66,7 +71,16 @@ fn grid() -> Vec<Weights> {
                 for blot in [0.0, 2.0] {
                     for relief in [0.2, 0.6, 1.0] {
                         for proportion in [2.0, 4.0, 8.0] {
-                            out.push(Weights { straddle, thin: straddle + 0.3, drop, hidden, blot, relief, proportion, ..d });
+                            out.push(Weights {
+                                straddle,
+                                thin: straddle + 0.3,
+                                drop,
+                                hidden,
+                                blot,
+                                relief,
+                                proportion,
+                                ..d
+                            });
                         }
                     }
                 }
@@ -90,7 +104,11 @@ fn main() {
     let distinct: BTreeSet<&str> = entries.iter().zip(&graded).filter(|(_, g)| g.0).map(|(e, _)| e.rows.as_str()).collect();
     println!("== dalmoori consonants (variant 8, overrides off)");
     println!("entries matched (any context): {any}/{}", entries.len());
-    println!("distinct bitmaps matched:      {}/{}", distinct.len(), entries.iter().map(|e| &e.rows).collect::<BTreeSet<_>>().len());
+    println!(
+        "distinct bitmaps matched:      {}/{}",
+        distinct.len(),
+        entries.iter().map(|e| &e.rows).collect::<BTreeSet<_>>().len()
+    );
     println!("matched in every context:      {all}/{}", entries.len());
     println!("heights 2..5 only:             {}/{}", short.iter().filter(|&&i| graded[i].0).count(), short.len());
     for (e, g) in entries.iter().zip(&graded).filter(|(_, g)| !g.1) {
@@ -111,7 +129,12 @@ fn main() {
             .chunks(grid.len().div_ceil(8))
             .map(|chunk| {
                 let chunk = chunk.to_vec();
-                s.spawn(move || chunk.into_iter().map(|w| grade(project, w, entries).into_iter().map(|g| g.0).collect()).collect::<Vec<Vec<bool>>>())
+                s.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .map(|w| grade(project, w, entries).into_iter().map(|g| g.0).collect())
+                        .collect::<Vec<Vec<bool>>>()
+                })
             })
             .collect();
         threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
@@ -126,7 +149,13 @@ fn main() {
         let first = tied[0];
         held_total += first;
         let of = entries.iter().filter(|e| e.jamo == jamo).count();
-        println!("{jamo}: trained {top}/{} | held out {first}/{of} (ties: {}, worst {}, best {})", entries.len() - of, tied.len(), tied.iter().min().unwrap(), tied.iter().max().unwrap());
+        println!(
+            "{jamo}: trained {top}/{} | held out {first}/{of} (ties: {}, worst {}, best {})",
+            entries.len() - of,
+            tied.len(),
+            tied.iter().min().unwrap(),
+            tied.iter().max().unwrap()
+        );
     }
     println!("held out total: {held_total}/{}", entries.len());
 
@@ -136,7 +165,9 @@ fn main() {
         .map(|l| {
             let hex = &l[5..];
             // bit x = column x
-            (0..16).map(|y| u32::from(u16::from_str_radix(&hex[y * 4..y * 4 + 4], 16).unwrap().reverse_bits())).collect()
+            (0..16)
+                .map(|y| u32::from(u16::from_str_radix(&hex[y * 4..y * 4 + 4], 16).unwrap().reverse_bits()))
+                .collect()
         })
         .collect();
     for corner in [true, false] {
@@ -163,9 +194,17 @@ fn main() {
                 (exact, both as f64 / either as f64, same as f64 / (11172.0 * 256.0))
             };
             // one global alignment of our 14x14 area inside their 16x16 cell
-            let (dx, dy) = (0..3).flat_map(|x| (0..3).map(move |y| (x, y))).max_by(|a, b| measure(a.0, a.1).1.total_cmp(&measure(b.0, b.1).1)).unwrap();
+            let (dx, dy) = (0..3)
+                .flat_map(|x| (0..3).map(move |y| (x, y)))
+                .max_by(|a, b| measure(a.0, a.1).1.total_cmp(&measure(b.0, b.1).1))
+                .unwrap();
             let (exact, iou, same) = measure(dx, dy);
-            println!("variant {} corner={corner} offset=({dx},{dy}): identical syllables {exact}/11172, ink overlap (both/either) {:.1}%, equal pixels of 16x16 {:.1}%", font.variant.id, iou * 100.0, same * 100.0);
+            println!(
+                "variant {} corner={corner} offset=({dx},{dy}): identical syllables {exact}/11172, ink overlap (both/either) {:.1}%, equal pixels of 16x16 {:.1}%",
+                font.variant.id,
+                iou * 100.0,
+                same * 100.0
+            );
         }
     }
 }

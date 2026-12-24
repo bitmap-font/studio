@@ -1,19 +1,116 @@
-fn main() {
-    let dir = std::path::Path::new("fonts/bitkodi");
-    let files = bitkodi::project::read_dir(dir).unwrap();
-    let (project, diags) = bitkodi::project::load(&files, "");
-    for d in &diags {
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use bitkodi::check::{check_dir, duplicates, lowest};
+
+const USAGE: &str = "usage:
+  bitkodi build  [PROJECT] [--out DIR]
+  bitkodi check  [PROJECT]
+  bitkodi review [PROJECT] [--base REV] [--port PORT]
+PROJECT defaults to fonts/bitkodi";
+
+struct Args {
+    command: String,
+    project: PathBuf,
+    out: PathBuf,
+    base: String,
+    port: u16,
+}
+
+fn parse() -> Option<Args> {
+    let mut args = std::env::args().skip(1);
+    let command = args.next()?;
+    let mut parsed = Args {
+        command,
+        project: "fonts/bitkodi".into(),
+        out: "out".into(),
+        base: "HEAD".into(),
+        port: 4173,
+    };
+    let mut positional = 0;
+    while let Some(arg) = args.next() {
+        match (parsed.command.as_str(), arg.as_str()) {
+            ("build", "--out") => parsed.out = args.next()?.into(),
+            ("review", "--base") => parsed.base = args.next()?,
+            ("review", "--port") => parsed.port = args.next()?.parse().ok()?,
+            (_, a) if !a.starts_with('-') && positional == 0 => {
+                positional += 1;
+                parsed.project = a.into();
+            }
+            _ => return None,
+        }
+    }
+    Some(parsed)
+}
+
+fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn run(args: &Args) -> Result<bool, String> {
+    if args.command == "review" {
+        bitkodi::review::serve(&args.project, &args.base, args.port)?;
+        return Ok(true);
+    }
+    let checked = check_dir(&args.project, &Default::default());
+    for d in &checked.diags {
         eprintln!("{d}");
     }
-    let project = project.unwrap();
-    let cache = Default::default();
-    let start = std::time::Instant::now();
-    let fonts = bitkodi::typeset::typeset(&project, &cache).unwrap();
-    eprintln!("{:?}", start.elapsed());
-    for f in &fonts {
-        println!("== {}", f.variant.id);
-        for c in std::env::args().nth(1).unwrap_or("를각한글뷁쀍괜의없읽홍춤".into()).chars() {
-            println!("{c}\n{}", f.glyphs[c as usize - 0xAC00].bitmap.text());
+    let errors = checked.diags.iter().filter(|d| !d.warning).count();
+    let Some((project, fonts)) = checked.result else {
+        eprintln!("{errors} error(s), {} warning(s)", checked.diags.len() - errors);
+        return Ok(false);
+    };
+    if args.command == "check" {
+        println!("ok: {} variants x 11172 syllables, {} warning(s)", fonts.len(), checked.diags.len());
+        return Ok(true);
+    }
+    std::fs::create_dir_all(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
+    for font in &fonts {
+        let v = &font.variant;
+        let bytes = bitkodi::ttf::write(font, &v.name, project.timestamp);
+        let path = args.out.join(format!("{}-{}.ttf", project.name, v.id));
+        save(&path, &bytes)?;
+
+        let groups = duplicates(font);
+        let syllables: usize = groups.iter().map(Vec::len).sum();
+        let mut report = format!("{} groups, {syllables} syllables\n", groups.len());
+        for g in &groups {
+            writeln!(report, "{}", g.iter().collect::<String>()).unwrap();
+        }
+        let duplicates_path = args.out.join(format!("duplicates-{}.txt", v.id));
+        save(&duplicates_path, report.as_bytes())?;
+
+        let mut report = String::new();
+        for i in lowest(font, 100) {
+            let g = &font.glyphs[i];
+            writeln!(report, "{} {:.2}\n{}", g.char, g.score, g.bitmap.text()).unwrap();
+        }
+        save(&args.out.join(format!("lowest-{}.txt", v.id)), report.as_bytes())?;
+        println!(
+            "{} {} bytes, {} glyphs; identical: {} groups / {syllables} syllables ({})",
+            path.display(),
+            bytes.len(),
+            font.glyphs.len() + 1,
+            groups.len(),
+            duplicates_path.display()
+        );
+    }
+    Ok(true)
+}
+
+fn main() -> ExitCode {
+    let Some(args) = parse().filter(|a| ["build", "check", "review"].contains(&a.command.as_str())) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    match run(&args) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
         }
     }
 }
