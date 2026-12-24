@@ -1,17 +1,102 @@
-# @bitmap-font/studio
+# bitmap-font/studio — Bitkodi 빌드 도구
 
-Free & Modern Bitmap Font Toolchain for Retro-themed Artists
+자모 원본 한 벌(획 중심선)에서 한글 완성형 11,172자(U+AC00~D7A3)를 세 갈래의 비트맵으로 만들어 TTF로 낸다.
+격자마다 글자를 손으로 그리지 않고, 원본 하나를 격자에 맞게 줄인다.
 
-## Roadmap
+| 갈래 | 칸 | 그리는 영역 | 획(세로×가로 두께) | 획 사이 간격 |
+|---|---|---|---|---|
+| `8` | 8×8 | 7×7 | 1×1 | 1, 빽빽하면 0 |
+| `8x2` | 16×16 | 14×14 | 2×2 | 2, 빽빽하면 1 |
+| `16` | 16×16 | 14×14 | 2×1 | 1, 빽빽하면 0 |
 
-- [ ] Make cli for happy path
-- [ ] Make CI
-- [ ] Make GUI editor for happy path
+값은 `fonts/bitkodi/bitkodi.toml`의 `[[variant]]`에서 바꾼다(`cell`, `draw`, `stroke`, `gap`, `min_gap`, `corner`).
 
-## Core Concepts
+## 명령
 
-- Powered by YAFF the sophisticated visual font format
-  - the glyphs require no complex tool for editing/viewing
-  - the glyphs can be easily managed with VCS supporting text diff
-- Powered by bitmap-font/studio
-  - glyph crafting with custom ruleset
+```sh
+cargo run --release -- build  [프로젝트] [--out DIR]              # DIR(기본 out/)에 TTF와 보고 파일
+cargo run --release -- check  [프로젝트]                          # 오류면 종료 코드 1
+cargo run --release -- review [프로젝트] [--base REV] [--port N]  # http://127.0.0.1:4173/
+```
+
+프로젝트의 기본값은 `fonts/bitkodi`다.
+
+- **build**: 갈래별 TTF, 픽셀이 같은 음절 목록(`duplicates-*.txt`), 점수가 가장 낮은 100자(`lowest-*.txt`).
+  시각은 설정의 `timestamp`를 쓰므로 같은 입력이면 같은 바이트가 나온다.
+- **check**: 누락, 파싱 오류, 캔버스·그리는 영역 넘침, 겹친 override를 `파일:줄`로 알리고 실패한다.
+  거의 같은 좌표(변 길이의 2% 미만 차이)와 아무 데도 쓰이지 않는 override는 경고다.
+- **review**: 읽기 전용 페이지. 원본을 저장하면 `--base`(기본 `HEAD`)와 달라진 음절의 전후를 보인다.
+  점수 낮은 순, 문장 비교를 볼 수 있고, 글자를 누르면 틀, 쓴 조각, 점수 항목, 탈락 후보와 이유,
+  같은 조각을 쓰는 음절이 나온다. 원본이 깨지면 파일·줄과 함께 오류를 보이고 마지막으로 성공한 글자를 유지한다.
+
+## 원본 형식
+
+`consonant/ㄱ.stroke`, `vowel/ㅏ.stroke`. 머리글, `---`, 도형을 한 줄에 하나씩 쓴다. `#`로 시작하는 줄은 주석이다.
+
+```
+width = 16
+height = 16
+rest = [0, 0, 10, 16]
+---
+path d="M0 0 V16"
+path d="M0 8 H16"
+```
+
+- `path`는 `M L H V Z`(절대 좌표)만, `ellipse`는 `cx= cy= rx= ry=`를 받는다. 모두 **획 중심선**이다.
+- `width`·`height`는 좌표계 크기일 뿐이다. 도형의 테두리 상자가 그 부품이 받은 칸에 맞춰진다.
+- **같은 좌표값이 곧 같은 줄**이다. 같은 `y`의 가로획은 같은 픽셀 줄에 놓인다.
+- `rest = [x, y, w, h]`는 다음 부품에게 남기는 직사각형이다. 틀 크기의 선호 비율이 여기서 나온다.
+  모음은 남는 쪽, 자음은 받침으로 놓일 때 남기는 쪽을 적는다.
+- `ㄱ.side.stroke`가 있으면 세로모음 옆 초성에 그 모양을 쓴다.
+- 겹자모는 원본을 따로 두지 않고 `bitkodi.toml`의 `[compound]`(모음), `[cluster]`(자음)에서 둘을 잇는다.
+
+## 배치 `A |+ B`
+
+A를 먼저 놓고 남은 직사각형을 B에게 준다. 음절은 `받침 |+ 세로모음 |+ 가로모음 |+ 초성` 순이다.
+`각` = ᆨ |+ ᅡ |+ ᄀ. `과`의 ㅘ는 `ㅏ |+ ㅗ`가 된다.
+
+틀(각 부품의 폭·높이·간격)은 음절마다가 아니라 (모음, 받침)마다 하나를, **초성 19자의 감점 합이 가장 작은 것**으로 고른다.
+그래서 같은 틀의 음절은 받침 높이가 같다.
+
+## 줄이기와 점수
+
+부품마다 좌표를 픽셀 줄에 배정하는 모든 방법에 걸치기·버리기·얇게·끝 줄이기를 조합해 후보를 만들고,
+감점이 가장 작은 것을 고른다. 동점이면 먼저 만든 후보(윗줄·왼쪽 우선)다. 항목과 가중치는 `src/engine.rs`의 `Weights`에 있다.
+
+- 비율, 대칭, 간격 줄임 < 걸치기 < 얇게 < 버리기, 겹침, 끊김
+- 사라지거나 묻히는 획, 뭉친 네모
+- 구별: 같은 자리·같은 상자의 다른 자모와 같은 그림이면 감점
+- 버리기·얇게는 이웃 부품 쪽 획만(초성은 맨 아래, 받침은 맨 위)
+
+## override
+
+`overrides/*.yaff`에 손으로 그린 비트맵을 둔다(`@` 칠함, `.` 빔). YAFF는 여기에만 쓴다.
+
+```
+# 음절 전체, 모든 갈래
+각:
+    @@@@@.@
+    ....@.@
+
+# 갈래 8에서만, ㄹ 초성이 5×4 칸일 때, 세로모음 옆에서만
+ㄹ.onset.5x4.side@8:
+    @@@@@
+    ...@@
+    @@@..
+    @@@@@
+```
+
+- 라벨: `글자[@갈래]` 또는 `자모.{onset|coda|vowel}.WxH[.side|.below][@갈래]`. `.side`/`.below`는 초성만.
+- 음절 override가 조각 override를 덮는다. 같은 대상에서는 조건이 더 좁은 쪽이 이기고,
+  똑같이 좁은 둘이 같은 글자에 걸리면 check 오류다.
+- override는 그림만 바꾼다. 틀과 점수는 엔진 결과로 정해진다.
+
+## 개발
+
+```sh
+cargo test --release                      # review의 HTTP 테스트는 localhost 바인딩이 필요하다
+cargo run --release --example score       # 정답지 채점(override 끔), 자음 하나 빼기, 이야기체 대조
+cargo run --release --example show -- 를각  # 세 갈래 텍스트 그림. --lowest: 점수 낮은 10자
+```
+
+정답지와 채점 기준은 [`testdata/ref/README.md`](testdata/ref/README.md).
