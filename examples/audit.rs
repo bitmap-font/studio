@@ -35,6 +35,8 @@ fn main() {
             let (fit, shared) = full_strokes_fit(&project, &font.variant, &cache);
             let (by_score, needed): (Vec<char>, Vec<char>) = a.thinned.iter().partition(|c| fit.contains(c));
             println!("    thinned: {} cannot be drawn at full thickness, {} could be", needed.len(), by_score.len());
+            let all: std::collections::BTreeSet<char> = fit.iter().copied().collect();
+            std::fs::write(out.join(format!("audit-{id}-full-fits.txt")), all.into_iter().collect::<String>()).unwrap();
             println!(
                 "    full thickness: {} syllables in some frame, at most {shared} with one frame per vowel and coda",
                 fit.len()
