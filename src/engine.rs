@@ -1,0 +1,628 @@
+//! Degrades one stroke source into a pixel box: enumerate line placements, score them, keep the best.
+
+use crate::source::{Shape, Stroke};
+
+/// Small bitmap, at most 32 pixels wide. Bit `x` of `rows[y]` is pixel (x, y).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Bitmap {
+    pub width: usize,
+    pub rows: Vec<u32>,
+}
+
+impl Bitmap {
+    pub fn new(width: usize, height: usize) -> Self {
+        Bitmap { width, rows: vec![0; height] }
+    }
+    pub fn height(&self) -> usize {
+        self.rows.len()
+    }
+    pub fn get(&self, x: usize, y: usize) -> bool {
+        self.rows[y] >> x & 1 == 1
+    }
+    pub fn set(&mut self, x: usize, y: usize) {
+        if x < self.width && y < self.rows.len() {
+            self.rows[y] |= 1 << x;
+        }
+    }
+    pub fn clear(&mut self, x: usize, y: usize) {
+        self.rows[y] &= !(1 << x);
+    }
+    pub fn blit(&mut self, other: &Bitmap, x: usize, y: usize) {
+        for (dy, row) in other.rows.iter().enumerate() {
+            self.rows[y + dy] |= row << x;
+        }
+    }
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for y in 0..self.height() {
+            out.extend((0..self.width).map(|x| if self.get(x, y) { '#' } else { '.' }));
+            out.push('\n');
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Pen {
+    /// width of a vertical stroke
+    pub tx: usize,
+    /// height of a horizontal stroke
+    pub ty: usize,
+    /// preferred blank pixels between parallel strokes
+    pub gap: usize,
+    /// smallest gap a crowded part may use
+    pub min_gap: usize,
+}
+
+/// Which side of a part touches another part; strokes are only sacrificed there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Neighbor {
+    Below,
+    Above,
+    None,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Weights {
+    pub proportion: f64,
+    pub squeeze: f64,
+    pub straddle: f64,
+    pub thin: f64,
+    pub drop: f64,
+    pub merge: f64,
+    pub shorten: f64,
+    /// part of a squeeze penalty removed when the middle bar is shortened
+    pub relief: f64,
+    pub hidden: f64,
+    pub blot: f64,
+    pub broken: f64,
+    pub distinct: f64,
+}
+
+impl Default for Weights {
+    fn default() -> Self {
+        Weights { proportion: 4.0, squeeze: 1.0, straddle: 1.6, thin: 2.2, drop: 3.0, merge: 3.5, shorten: 0.3, relief: 0.6, hidden: 1.5, blot: 2.0, broken: 4.0, distinct: 4.0 }
+    }
+}
+
+pub const TERMS: [&str; 11] = ["proportion", "squeeze", "straddle", "thin", "drop", "merge", "shorten", "hidden", "blot", "broken", "distinct"];
+const PROPORTION: usize = 0;
+const SQUEEZE: usize = 1;
+const STRADDLE: usize = 2;
+const THIN: usize = 3;
+const DROP: usize = 4;
+const MERGE: usize = 5;
+const SHORTEN: usize = 6;
+const HIDDEN: usize = 7;
+const BLOT: usize = 8;
+const BROKEN: usize = 9;
+pub const DISTINCT: usize = 10;
+
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub bitmap: Bitmap,
+    /// penalty per entry of [`TERMS`]
+    pub terms: [f64; TERMS.len()],
+    pub cost: f64,
+    /// human readable description of the line placement
+    pub how: String,
+    /// pixels at the top-left and bottom-left corners, for the paint style
+    pub top_left: Vec<(usize, usize)>,
+    pub bottom_left: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Paint,
+    Drop,
+    Thin,
+    Straddle,
+}
+
+struct Seg {
+    a: (usize, usize),
+    b: (usize, usize),
+    ellipse: Option<usize>,
+}
+
+struct Skeleton {
+    u: Vec<f64>,
+    v: Vec<f64>,
+    segs: Vec<Seg>,
+    /// hooks: (segment, tail end vertex on a vertical, foot vertex on a horizontal)
+    hooks: Vec<(usize, (usize, usize), (usize, usize))>,
+}
+
+fn axis(values: impl Iterator<Item = f64>) -> Vec<f64> {
+    let mut v: Vec<f64> = values.collect();
+    v.sort_by(f64::total_cmp);
+    v.dedup();
+    v
+}
+
+fn skeleton(shape: &Shape) -> Skeleton {
+    let ends = |s: &Stroke| match *s {
+        Stroke::Segment(a, b) | Stroke::Ellipse(a, b) => [a, b],
+    };
+    let xs = axis(shape.strokes.iter().flat_map(|s| ends(s).map(|p| p.0)));
+    let ys = axis(shape.strokes.iter().flat_map(|s| ends(s).map(|p| p.1)));
+    let norm = |list: &[f64]| -> Vec<f64> {
+        let (lo, hi) = (list[0], list[list.len() - 1]);
+        list.iter().map(|v| if hi > lo { (v - lo) / (hi - lo) } else { 0.5 }).collect()
+    };
+    let id = |p: (f64, f64)| (xs.iter().position(|x| *x == p.0).unwrap(), ys.iter().position(|y| *y == p.1).unwrap());
+    let mut segs = Vec::new();
+    for (i, stroke) in shape.strokes.iter().enumerate() {
+        match *stroke {
+            Stroke::Segment(a, b) => segs.push(Seg { a: id(a), b: id(b), ellipse: None }),
+            Stroke::Ellipse(a, b) => {
+                let ((x0, y0), (x1, y1)) = (id(a), id(b));
+                for (p, q) in [((x0, y0), (x1, y0)), ((x0, y1), (x1, y1)), ((x0, y0), (x0, y1)), ((x1, y0), (x1, y1))] {
+                    segs.push(Seg { a: p, b: q, ellipse: Some(i) });
+                }
+            }
+        }
+    }
+    let mut hooks = Vec::new();
+    for (i, s) in segs.iter().enumerate() {
+        if s.a.0 == s.b.0 || s.a.1 == s.b.1 {
+            continue;
+        }
+        let on = |p: (usize, usize), vertical: bool| {
+            segs.iter().any(|o| (o.a == p || o.b == p) && if vertical { o.a.0 == o.b.0 } else { o.a.1 == o.b.1 })
+        };
+        for (tail, foot) in [(s.a, s.b), (s.b, s.a)] {
+            if on(tail, true) && on(foot, false) && ys[foot.1] > ys[tail.1] {
+                hooks.push((i, tail, foot));
+            }
+        }
+    }
+    Skeleton { u: norm(&xs), v: norm(&ys), segs, hooks }
+}
+
+/// Non-decreasing positions with the first at 0 and the last at `max`, each near its proportional place.
+fn placements(u: &[f64], max: usize) -> Vec<Vec<usize>> {
+    if u.len() == 1 {
+        return vec![vec![max / 2]];
+    }
+    fn go(u: &[f64], max: usize, i: usize, prefix: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if i == u.len() - 1 {
+            prefix.push(max);
+            out.push(prefix.clone());
+            prefix.pop();
+            return;
+        }
+        let target = u[i] * max as f64;
+        let lo = (target - 3.0).floor().max(*prefix.last().unwrap() as f64) as usize;
+        let hi = ((target + 3.0).ceil() as usize).min(max);
+        for p in lo..=hi {
+            prefix.push(p);
+            go(u, max, i + 1, prefix, out);
+            prefix.pop();
+        }
+    }
+    let mut out = Vec::new();
+    go(u, max, 1, &mut vec![0], &mut out);
+    out
+}
+
+fn proportion(u: &[f64], pos: &[f64], max: usize) -> f64 {
+    if max == 0 {
+        return u.iter().map(|u| u * u).sum::<f64>() / u.len() as f64;
+    }
+    u.iter().zip(pos).map(|(u, p)| (p / max as f64 - u).powi(2)).sum()
+}
+
+fn overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+/// Penalty for two parallel strokes whose pixel distance is `gap`.
+fn crowding(gap: isize, pen: Pen, w: &Weights) -> (f64, f64) {
+    if gap >= pen.gap as isize {
+        (0.0, 0.0)
+    } else if gap >= pen.min_gap as isize {
+        (w.squeeze * (pen.gap as isize - gap) as f64, 0.0)
+    } else {
+        (0.0, w.merge * (pen.min_gap as isize - gap).min(2) as f64 + w.squeeze)
+    }
+}
+
+fn line_pixels(a: (isize, isize), b: (isize, isize)) -> Vec<(isize, isize)> {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let n = dx.abs().max(dy.abs());
+    if n == 0 {
+        return vec![a];
+    }
+    (0..=n).map(|i| (a.0 + (2 * dx * i + n).div_euclid(2 * n), a.1 + (2 * dy * i + n).div_euclid(2 * n))).collect()
+}
+
+fn components(b: &Bitmap) -> usize {
+    let mut seen = Bitmap::new(b.width, b.height());
+    let mut count = 0;
+    for y in 0..b.height() {
+        for x in 0..b.width {
+            if !b.get(x, y) || seen.get(x, y) {
+                continue;
+            }
+            count += 1;
+            let mut stack = vec![(x, y)];
+            seen.set(x, y);
+            while let Some((x, y)) = stack.pop() {
+                for ny in y.saturating_sub(1)..(y + 2).min(b.height()) {
+                    for nx in x.saturating_sub(1)..(x + 2).min(b.width) {
+                        if b.get(nx, ny) && !seen.get(nx, ny) {
+                            seen.set(nx, ny);
+                            stack.push((nx, ny));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Whether the grid point `p` lies on the stroke.
+fn touches(p: (usize, usize), s: &Seg) -> bool {
+    let between = |v: usize, a: usize, b: usize| v >= a.min(b) && v <= a.max(b);
+    s.a == p || s.b == p || (s.a.0 == s.b.0 && p.0 == s.a.0 && between(p.1, s.a.1, s.b.1)) || (s.a.1 == s.b.1 && p.1 == s.a.1 && between(p.0, s.a.0, s.b.0))
+}
+
+fn source_components(sk: &Skeleton) -> usize {
+    let mut group: Vec<usize> = (0..sk.segs.len()).collect();
+    for i in 0..sk.segs.len() {
+        for j in 0..sk.segs.len() {
+            let (a, b) = (&sk.segs[i], &sk.segs[j]);
+            if touches(a.a, b) || touches(a.b, b) || (a.ellipse.is_some() && a.ellipse == b.ellipse) {
+                let (from, to) = (group[i], group[j]);
+                group.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
+            }
+        }
+    }
+    group.sort_unstable();
+    group.dedup();
+    group.len()
+}
+
+/// All distinct bitmaps for `shape` in a `width`x`height` box, best first, at most `keep`.
+/// An empty result means a stroke does not fit the box at all.
+pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Neighbor, weights: &Weights, keep: usize) -> Vec<Candidate> {
+    let sk = skeleton(shape);
+    if width < pen.tx || height < pen.ty {
+        return Vec::new();
+    }
+    let (mx, my) = (width - pen.tx, height - pen.ty);
+    let w = weights;
+    let sources = source_components(&sk);
+
+    let horizontal: Vec<&Seg> = sk.segs.iter().filter(|s| s.a.1 == s.b.1).collect();
+    let vertical: Vec<&Seg> = sk.segs.iter().filter(|s| s.a.0 == s.b.0).collect();
+    let xr = |s: &Seg| (s.a.0.min(s.b.0), s.a.0.max(s.b.0));
+    let yr = |s: &Seg| (s.a.1.min(s.b.1), s.a.1.max(s.b.1));
+    let mut lines: Vec<usize> = horizontal.iter().map(|s| s.a.1).collect();
+    lines.sort_unstable();
+    lines.dedup();
+
+    // x positions are chosen first: they only interact through vertical stroke spacing
+    let mut xs: Vec<(f64, f64, f64, Vec<usize>)> = placements(&sk.u, mx)
+        .into_iter()
+        .map(|pos| {
+            let prop = w.proportion * proportion(&sk.u, &pos.iter().map(|&p| p as f64).collect::<Vec<_>>(), mx);
+            let (mut squeeze, mut merge) = (0.0, 0.0);
+            for (i, a) in vertical.iter().enumerate() {
+                for b in &vertical[i + 1..] {
+                    let (l, r) = if a.a.0 < b.a.0 { (a, b) } else { (b, a) };
+                    if l.a.0 != r.a.0 && overlap(yr(l), yr(r)) {
+                        let (s, m) = crowding(pos[r.a.0] as isize - (pos[l.a.0] + pen.tx) as isize, pen, w);
+                        squeeze += s;
+                        merge += m;
+                    }
+                }
+            }
+            (prop, squeeze, merge, pos)
+        })
+        .collect();
+    xs.sort_by(|a, b| (a.0 + a.1 + a.2).total_cmp(&(b.0 + b.1 + b.2)).then_with(|| a.3.cmp(&b.3)));
+    xs.truncate(2);
+
+    // options per horizontal line
+    let options: Vec<Vec<Line>> = lines
+        .iter()
+        .map(|&y| {
+            let mut list = vec![Line::Paint];
+            let segs: Vec<&&Seg> = horizontal.iter().filter(|s| s.a.1 == y).collect();
+            if segs.iter().any(|s| s.ellipse.is_some()) {
+                return list;
+            }
+            let sacrificial = lines.len() > 1
+                && match neighbor {
+                    Neighbor::Below => y == *lines.last().unwrap() && y == sk.v.len() - 1,
+                    Neighbor::Above => y == lines[0] && y == 0,
+                    Neighbor::None => false,
+                };
+            if sacrificial {
+                list.push(Line::Drop);
+                if pen.ty > 1 {
+                    list.push(Line::Thin);
+                }
+            }
+            if segs.len() == 1 && y != 0 && y != sk.v.len() - 1 {
+                let dir = |x: usize| {
+                    let p = (x, y);
+                    let up = vertical.iter().any(|v| (v.a == p || v.b == p) && yr(v).0 < y);
+                    let down = vertical.iter().any(|v| (v.a == p || v.b == p) && yr(v).1 > y);
+                    (up, down)
+                };
+                let (l, r) = xr(segs[0]);
+                if (dir(l), dir(r)) == ((false, true), (true, false)) {
+                    list.push(Line::Straddle);
+                }
+            }
+            list
+        })
+        .collect();
+    let mut choices: Vec<Vec<Line>> = vec![Vec::new()];
+    for list in &options {
+        choices = choices.iter().flat_map(|c| list.iter().map(move |o| [c.as_slice(), &[*o]].concat())).collect();
+    }
+
+    let mut found: Vec<(Candidate, Vec<usize>)> = Vec::new();
+    let ys = placements(&sk.v, my);
+    for (xprop, xsqueeze, xmerge, x) in &xs {
+        for y in &ys {
+            for choice in &choices {
+                for shorten in [false, true] {
+                    let mut terms = [0.0; TERMS.len()];
+                    // a straddled bar sits halfway between its two rows
+                    let centre = |i: usize| y[i] as f64 + if lines.iter().zip(choice).any(|(&l, &c)| l == i && c == Line::Straddle) { pen.ty as f64 - 0.5 } else { 0.0 };
+                    terms[PROPORTION] = xprop + w.proportion * proportion(&sk.v, &(0..y.len()).map(centre).collect::<Vec<_>>(), my);
+                    terms[SQUEEZE] = *xsqueeze;
+                    terms[MERGE] = *xmerge;
+                    let kind = |line: usize| lines.iter().position(|l| *l == line).map_or(Line::Paint, |i| choice[i]);
+                    // top pixel row and thickness of a horizontal line at one of its ends
+                    let row = |p: (usize, usize)| -> (usize, usize) {
+                        let base = y[p.1];
+                        match kind(p.1) {
+                            Line::Paint => (base, pen.ty),
+                            Line::Drop => (base, pen.ty),
+                            Line::Thin if neighbor == Neighbor::Below => (base + pen.ty - 1, 1),
+                            Line::Thin => (base, 1),
+                            Line::Straddle => {
+                                let right = horizontal.iter().any(|s| s.a.1 == p.1 && xr(s).1 == p.0);
+                                (base + pen.ty - 1 + usize::from(!right), 1)
+                            }
+                        }
+                    };
+                    if lines.iter().any(|&l| kind(l) == Line::Straddle && y[l] + pen.ty >= height) {
+                        continue;
+                    }
+                    for c in choice {
+                        match c {
+                            Line::Paint => {}
+                            Line::Drop => terms[DROP] += w.drop,
+                            Line::Thin => terms[THIN] += w.thin,
+                            Line::Straddle => terms[STRADDLE] += w.straddle,
+                        }
+                    }
+
+                    // spacing of horizontal strokes, using the rows actually painted
+                    let mut tight = Vec::new();
+                    for (i, a) in horizontal.iter().enumerate() {
+                        for b in &horizontal[i + 1..] {
+                            let (t, u) = if a.a.1 < b.a.1 { (a, b) } else { (b, a) };
+                            if t.a.1 == u.a.1 || !overlap(xr(t), xr(u)) || kind(t.a.1) == Line::Drop || kind(u.a.1) == Line::Drop {
+                                continue;
+                            }
+                            let straddled = kind(t.a.1) == Line::Straddle || kind(u.a.1) == Line::Straddle;
+                            let upper_end = (row(t.a).0 + row(t.a).1).max(row(t.b).0 + row(t.b).1);
+                            let lower_start = row(u.a).0.min(row(u.b).0);
+                            let gap = lower_start as isize - upper_end as isize;
+                            let (s, m) = crowding(gap, pen, w);
+                            if straddled {
+                                // the two halves already separate the strokes visually
+                                if gap < 0 {
+                                    terms[MERGE] += m;
+                                }
+                            } else {
+                                terms[SQUEEZE] += s;
+                                terms[MERGE] += m;
+                                if s + m > 0.0 {
+                                    tight.push((t.a.1, u.a.1, s));
+                                }
+                            }
+                        }
+                    }
+
+                    // shortening the free end of a crowded middle bar
+                    let mut short = Vec::new();
+                    if shorten {
+                        for (si, s) in horizontal.iter().enumerate() {
+                            let line = s.a.1;
+                            if s.ellipse.is_some() || line == lines[0] || line == *lines.last().unwrap() || !tight.iter().any(|t| t.0 == line || t.1 == line) {
+                                continue;
+                            }
+                            let (l, r) = xr(s);
+                            let free = |x: usize| !sk.segs.iter().any(|o| !std::ptr::eq(o, *s) && touches((x, line), o));
+                            if free(l) != free(r) {
+                                short.push((si, free(r)));
+                                for t in tight.iter().filter(|t| t.0 == line || t.1 == line) {
+                                    terms[SQUEEZE] -= t.2 * w.relief;
+                                }
+                                terms[SHORTEN] += w.shorten;
+                            }
+                        }
+                        if short.is_empty() {
+                            continue;
+                        }
+                    }
+
+                    let mut bitmap = Bitmap::new(width, height);
+                    let mut bars = Bitmap::new(width, height);
+                    let mut skip: Vec<usize> = Vec::new();
+                    // (tail vertex, its row): the tail of a hook runs at 45 degrees
+                    let mut tails: Vec<((usize, usize), usize)> = Vec::new();
+                    for &(seg, tail, foot) in &sk.hooks {
+                        let run = x[tail.0].abs_diff(x[foot.0]);
+                        let fy = row(foot).0;
+                        if fy > run {
+                            tails.push((tail, fy - run));
+                        } else {
+                            // too short for a tail: straighten it
+                            tails.push((tail, fy));
+                            skip.push(seg);
+                            skip.extend(sk.segs.iter().enumerate().filter(|(_, o)| o.a.1 == o.b.1 && (o.a == foot || o.b == foot)).map(|(i, _)| i));
+                        }
+                    }
+                    let at = |p: (usize, usize)| tails.iter().find(|t| t.0 == p).map_or_else(|| row(p), |t| (t.1, pen.ty));
+                    let stamp = |bm: &mut Bitmap, px: isize, py: isize, sw: usize, sh: usize| {
+                        for dy in 0..sh {
+                            for dx in 0..sw {
+                                if px >= 0 && py >= 0 {
+                                    bm.set(px as usize + dx, py as usize + dy);
+                                }
+                            }
+                        }
+                    };
+                    let mut hi = 0;
+                    for (i, s) in sk.segs.iter().enumerate() {
+                        let is_bar = s.a.1 == s.b.1;
+                        let this_bar = hi;
+                        if is_bar {
+                            hi += 1;
+                        }
+                        if skip.contains(&i) || (is_bar && kind(s.a.1) == Line::Drop) {
+                            continue;
+                        }
+                        if is_bar {
+                            let (l, r) = if s.a.0 < s.b.0 { (s.a, s.b) } else { (s.b, s.a) };
+                            let (mut x0, mut x1) = (x[l.0], x[r.0] + pen.tx);
+                            for &(si, right) in &short {
+                                if si == this_bar && x1 - x0 > pen.tx {
+                                    if right { x1 -= 1 } else { x0 += 1 }
+                                }
+                            }
+                            let (ry, t) = row(l);
+                            if kind(l.1) == Line::Straddle {
+                                let n = x1 - x0;
+                                let (low, high) = (row(l).0, row(r).0);
+                                stamp(&mut bitmap, x0 as isize, low as isize, n / 2 + 1, 1);
+                                stamp(&mut bitmap, (x1 - n / 2) as isize, high as isize, n / 2, 1);
+                            } else {
+                                stamp(&mut bitmap, x0 as isize, ry as isize, x1 - x0, t);
+                                stamp(&mut bars, x0 as isize, ry as isize, x1 - x0, t);
+                            }
+                        } else if s.a.0 == s.b.0 {
+                            let (top, bottom) = if s.a.1 < s.b.1 { (s.a, s.b) } else { (s.b, s.a) };
+                            let (y0, y1) = (at(top).0, at(bottom).0 + at(bottom).1);
+                            stamp(&mut bitmap, x[top.0] as isize, y0 as isize, pen.tx, y1.saturating_sub(y0).max(1));
+                        } else {
+                            let (from, to) = ((x[s.a.0] as isize, at(s.a).0 as isize), (x[s.b.0] as isize, at(s.b).0 as isize));
+                            for (px, py) in line_pixels(from, to) {
+                                stamp(&mut bitmap, px, py, pen.tx, pen.ty);
+                            }
+                        }
+                    }
+
+                    // ellipses lose their corners once there is an inside to keep
+                    let mut top_left = Vec::new();
+                    let mut bottom_left = Vec::new();
+                    for s in &sk.segs {
+                        if s.a.1 != s.b.1 || kind(s.a.1) != Line::Paint {
+                            continue;
+                        }
+                        let l = if s.a.0 < s.b.0 { s.a } else { s.b };
+                        let touching = |down: bool| sk.segs.iter().any(|o| o.a.0 == o.b.0 && (o.a == l || o.b == l) && if down { yr(o).1 > l.1 } else { yr(o).0 < l.1 });
+                        if s.ellipse.is_none() {
+                            if touching(true) && !touching(false) {
+                                top_left.push((x[l.0], row(l).0));
+                            }
+                            if touching(false) && !touching(true) {
+                                bottom_left.push((x[l.0], row(l).0 + row(l).1 - 1));
+                            }
+                        }
+                    }
+                    for (i, stroke) in shape.strokes.iter().enumerate() {
+                        if !matches!(stroke, Stroke::Ellipse(..)) {
+                            continue;
+                        }
+                        let own: Vec<&Seg> = sk.segs.iter().filter(|s| s.ellipse == Some(i)).collect();
+                        let (x0, x1) = (x[own[2].a.0], x[own[3].a.0] + pen.tx);
+                        let (y0, y1) = (y[own[0].a.1], y[own[1].a.1] + pen.ty);
+                        if x1 - x0 >= 2 * pen.tx + 1 && y1 - y0 >= 2 * pen.ty + 1 {
+                            for dy in 0..pen.ty {
+                                for dx in 0..pen.tx {
+                                    for (cx, cy) in [(x0 + dx, y0 + dy), (x1 - 1 - dx, y0 + dy), (x0 + dx, y1 - 1 - dy), (x1 - 1 - dx, y1 - 1 - dy)] {
+                                        // keep the pixels of the diagonal that closes the ring
+                                        if pen.tx == 1 || pen.ty == 1 || dx + dy == 0 {
+                                            bitmap.clear(cx, cy);
+                                            bars.clear(cx, cy);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for v in &vertical {
+                        if v.ellipse.is_some() {
+                            continue;
+                        }
+                        let (top, bottom) = if v.a.1 < v.b.1 { (v.a, v.b) } else { (v.b, v.a) };
+                        let (y0, y1) = (at(top).0, (at(bottom).0 + at(bottom).1).min(height));
+                        let col = x[top.0];
+                        let covered = |py: usize| (col..col + pen.tx).all(|px| bars.get(px, py));
+                        // an end that sticks out past the bars is part of the letter (the ears of ㅂ)
+                        let stub = |end: (usize, usize), py: usize| {
+                            !horizontal.iter().any(|h| touches(end, h)) && horizontal.iter().any(|h| touches((end.0, h.a.1), v)) && covered(py)
+                        };
+                        if (y0..y1).all(covered) || y1 > y0 && (stub(top, y0) || stub(bottom, y1 - 1)) {
+                            terms[HIDDEN] += w.hidden;
+                        }
+                    }
+                    let both = !horizontal.is_empty() && !vertical.is_empty() || lines.len() > 1;
+                    let ink = bitmap.rows.iter().fold(0, |a, r| a | r);
+                    let filled: Vec<u32> = bitmap.rows.iter().copied().filter(|r| *r != 0).collect();
+                    if both && ink != 0 && filled.iter().all(|r| *r == ink) && (ink >> ink.trailing_zeros()).wrapping_add(1).is_power_of_two() {
+                        terms[BLOT] += w.blot;
+                    }
+                    if components(&bitmap) > sources {
+                        terms[BROKEN] += w.broken;
+                    }
+
+                    let cost = terms.iter().sum::<f64>();
+                    let worst = found.len() >= keep && cost >= found.last().map_or(f64::MAX, |f| f.0.cost);
+                    let existing = found.iter().position(|f| f.0.bitmap == bitmap);
+                    if existing.map_or(worst, |i| found[i].0.cost <= cost) {
+                        continue;
+                    }
+                    if let Some(i) = existing {
+                        found.remove(i);
+                    }
+                    let how = describe(x, y, &lines, choice, !short.is_empty());
+                    let at = found.partition_point(|f| f.0.cost <= cost);
+                    found.insert(at, (Candidate { bitmap, terms, cost, how, top_left, bottom_left }, y.clone()));
+                    found.truncate(keep);
+                }
+            }
+        }
+    }
+    found.into_iter().map(|f| f.0).collect()
+}
+
+fn describe(x: &[usize], y: &[usize], lines: &[usize], choice: &[Line], shortened: bool) -> String {
+    let mut out = format!("x={x:?} y={y:?}");
+    for (line, c) in lines.iter().zip(choice) {
+        let name = match c {
+            Line::Paint => continue,
+            Line::Drop => "버림",
+            Line::Thin => "얇게",
+            Line::Straddle => "걸침",
+        };
+        out.push_str(&format!(" 가로줄{line}:{name}"));
+    }
+    if shortened {
+        out.push_str(" 끝줄임");
+    }
+    out
+}

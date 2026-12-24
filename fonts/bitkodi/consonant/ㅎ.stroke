@@ -1,0 +1,7 @@
+width = 16
+height = 16
+rest = [2, 0, 14, 9]
+---
+path d="M6 0 H10"
+path d="M0 4 H16"
+ellipse cx="8" cy="12" rx="6" ry="4"

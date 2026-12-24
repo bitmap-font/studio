@@ -1,0 +1,5 @@
+width = 16
+height = 16
+rest = [2, 0, 14, 9]
+---
+ellipse cx="8" cy="8" rx="8" ry="8"

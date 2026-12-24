@@ -1,0 +1,171 @@
+//! Grades the engine (overrides off) against `testdata/ref`.
+//! `cargo run --release --example score`
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use bitkodi::engine::Weights;
+use bitkodi::project::{self, Project};
+use bitkodi::typeset::{typeset, Cache, Form, Pieces};
+
+struct Entry {
+    jamo: char,
+    height: usize,
+    rows: String,
+    contexts: Vec<Form>,
+}
+
+fn entries() -> Vec<Entry> {
+    include_str!("../testdata/ref/dalmoori-graded.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            let contexts = f[4]
+                .split(',')
+                .map(|c| match c {
+                    "side" => Form::Side,
+                    "below" => Form::Below,
+                    "coda" => Form::Coda,
+                    other => panic!("unknown context {other}"),
+                })
+                .collect();
+            Entry { jamo: f[0].chars().next().unwrap(), height: f[2].parse().unwrap(), rows: f[3].into(), contexts }
+        })
+        .collect()
+}
+
+/// (matches in any context, matches in every context, what was drawn)
+fn grade(project: &Project, weights: Weights, entries: &[Entry]) -> Vec<(bool, bool, Vec<(Form, String)>)> {
+    let cache = Cache::with_weights(weights);
+    let variant = project.variants.iter().find(|v| v.id == "8").expect("variant 8");
+    let mut pieces = Pieces::new(project, variant, &cache);
+    entries
+        .iter()
+        .map(|e| {
+            let drawn: Vec<(Form, String)> = e
+                .contexts
+                .iter()
+                .map(|&f| {
+                    let piece = pieces.get(e.jamo, f, 5, e.height);
+                    let text = piece.bitmap().map_or(String::new(), |b| b.text().trim_end().replace('\n', "/"));
+                    (f, text)
+                })
+                .collect();
+            (drawn.iter().any(|d| d.1 == e.rows), drawn.iter().all(|d| d.1 == e.rows), drawn)
+        })
+        .collect()
+}
+
+fn grid() -> Vec<Weights> {
+    let d = Weights::default();
+    let mut out = vec![d];
+    for straddle in [1.2, 1.6, 2.0] {
+        for drop in [2.4, 3.0, 4.0] {
+            for hidden in [0.5, 1.5, 2.5] {
+                for blot in [0.0, 2.0] {
+                    for relief in [0.2, 0.6, 1.0] {
+                        for proportion in [2.0, 4.0, 8.0] {
+                            out.push(Weights { straddle, thin: straddle + 0.3, drop, hidden, blot, relief, proportion, ..d });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn main() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/bitkodi");
+    let (project, diags) = project::load(&project::read_dir(&dir).expect("project files"), "fonts/bitkodi/");
+    let mut project = project.unwrap_or_else(|| panic!("{diags:?}"));
+    project.overrides.clear();
+    let entries = entries();
+
+    let graded = grade(&project, Weights::default(), &entries);
+    let any = graded.iter().filter(|g| g.0).count();
+    let all = graded.iter().filter(|g| g.1).count();
+    let short: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].height <= 5).collect();
+    let distinct: BTreeSet<&str> = entries.iter().zip(&graded).filter(|(_, g)| g.0).map(|(e, _)| e.rows.as_str()).collect();
+    println!("== dalmoori consonants (variant 8, overrides off)");
+    println!("entries matched (any context): {any}/{}", entries.len());
+    println!("distinct bitmaps matched:      {}/{}", distinct.len(), entries.iter().map(|e| &e.rows).collect::<BTreeSet<_>>().len());
+    println!("matched in every context:      {all}/{}", entries.len());
+    println!("heights 2..5 only:             {}/{}", short.iter().filter(|&&i| graded[i].0).count(), short.len());
+    for (e, g) in entries.iter().zip(&graded).filter(|(_, g)| !g.1) {
+        println!("\n{} height {} {}", e.jamo, e.height, if g.0 { "(matched in some context only)" } else { "MISMATCH" });
+        for (form, drawn) in g.2.iter().filter(|d| d.1 != e.rows) {
+            println!("  context {}: want | got", form.name());
+            for (a, b) in e.rows.split('/').zip(drawn.split('/')) {
+                println!("    {a} | {b}");
+            }
+        }
+    }
+
+    println!("\n== leave one consonant out");
+    let results: Vec<Vec<bool>> = std::thread::scope(|s| {
+        let grid = grid();
+        let (project, entries) = (&project, &entries);
+        let threads: Vec<_> = grid
+            .chunks(grid.len().div_ceil(8))
+            .map(|chunk| {
+                let chunk = chunk.to_vec();
+                s.spawn(move || chunk.into_iter().map(|w| grade(project, w, entries).into_iter().map(|g| g.0).collect()).collect::<Vec<Vec<bool>>>())
+            })
+            .collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    println!("weight sets tried: {}", results.len());
+    let mut held_total = 0;
+    for jamo in "ㄱㄴㄷㄹㅁㅂㅋㅌ".chars() {
+        let count = |r: &Vec<bool>, held: bool| entries.iter().zip(r).filter(|(e, ok)| (e.jamo == jamo) == held && **ok).count();
+        let top = results.iter().map(|r| count(r, false)).max().unwrap();
+        // every weight set tied on the other seven is equally defensible: report their spread
+        let tied: Vec<usize> = results.iter().filter(|r| count(r, false) == top).map(|r| count(r, true)).collect();
+        let first = tied[0];
+        held_total += first;
+        let of = entries.iter().filter(|e| e.jamo == jamo).count();
+        println!("{jamo}: trained {top}/{} | held out {first}/{of} (ties: {}, worst {}, best {})", entries.len() - of, tied.len(), tied.iter().min().unwrap(), tied.iter().max().unwrap());
+    }
+    println!("held out total: {held_total}/{}", entries.len());
+
+    println!("\n== DOSIyagi Boldface 16 (variant 16 and 8x2)");
+    let iyagi: Vec<Vec<u32>> = include_str!("../testdata/ref/iyagi-bold-16.txt")
+        .lines()
+        .map(|l| {
+            let hex = &l[5..];
+            // bit x = column x
+            (0..16).map(|y| u32::from(u16::from_str_radix(&hex[y * 4..y * 4 + 4], 16).unwrap().reverse_bits())).collect()
+        })
+        .collect();
+    for corner in [true, false] {
+        let mut styled = project.clone();
+        styled.variants.iter_mut().filter(|v| v.id == "16").for_each(|v| v.iyagi_corner = corner);
+        for font in typeset(&styled, &Cache::default()).expect("typeset") {
+            if font.variant.id == "8" || (!corner && font.variant.id != "16") {
+                continue;
+            }
+            let measure = |dx: usize, dy: usize| {
+                let (mut exact, mut both, mut either, mut same) = (0usize, 0u64, 0u64, 0u64);
+                for (glyph, want) in font.glyphs.iter().zip(&iyagi) {
+                    let mut got = vec![0u32; 16];
+                    for (y, row) in glyph.bitmap.rows.iter().enumerate() {
+                        got[y + dy] = row << dx;
+                    }
+                    exact += usize::from(got == *want);
+                    for (a, b) in got.iter().zip(want) {
+                        both += u64::from((a & b).count_ones());
+                        either += u64::from((a | b).count_ones());
+                        same += u64::from(16 - ((a ^ b) & 0xffff).count_ones());
+                    }
+                }
+                (exact, both as f64 / either as f64, same as f64 / (11172.0 * 256.0))
+            };
+            // one global alignment of our 14x14 area inside their 16x16 cell
+            let (dx, dy) = (0..3).flat_map(|x| (0..3).map(move |y| (x, y))).max_by(|a, b| measure(a.0, a.1).1.total_cmp(&measure(b.0, b.1).1)).unwrap();
+            let (exact, iou, same) = measure(dx, dy);
+            println!("variant {} corner={corner} offset=({dx},{dy}): identical syllables {exact}/11172, ink overlap (both/either) {:.1}%, equal pixels of 16x16 {:.1}%", font.variant.id, iou * 100.0, same * 100.0);
+        }
+    }
+}

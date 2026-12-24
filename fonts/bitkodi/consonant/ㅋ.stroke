@@ -1,0 +1,6 @@
+width = 16
+height = 16
+rest = [2, 0, 14, 9]
+---
+path d="M0 0 H16 V16"
+path d="M0 8 H16"

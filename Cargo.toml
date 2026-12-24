@@ -1,18 +1,20 @@
-[workspace]
-resolver = "2"
-members = ["crates/gui", "crates/cli", "crates/yaff", "crates/lib"]
+[package]
+name = "bitkodi"
+version = "0.1.0"
+edition = "2021"
 
-[workspace.dependencies]
-# monorepo
-lib = { path = "./crates/lib" }
-yaff = { path = "./crates/yaff" }
+[dependencies]
+# 설정 파일(격자·획 굵기·간격) 파싱
+toml = "0.8"
+# review: 파일 저장을 OS 알림으로 받는다(폴링하지 않는다)
+notify = "8"
+# review: 웹 페이지로 보내는 JSON의 이스케이프
+serde_json = "1"
 
-# error-handling
-snafu = "0.8.5"
-color-eyre = "0.6"
-eyre = "0.6"
+[dev-dependencies]
+# TTF를 외부 구현으로 다시 그려 엔진 비트맵과 대조한다(테스트 전용)
+freetype-rs = { version = "0.37", features = ["bundled"] }
+harfbuzz-sys = { version = "0.6", default-features = false, features = ["bundled"] }
 
-# common libs
-clap = { version = "4.5.20", features = ["derive"] }
-jiff = "0.1"
-strum = "0.26"
+[profile.dev]
+opt-level = 1

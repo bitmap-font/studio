@@ -1,0 +1,237 @@
+//! A font project: `bitkodi.toml`, `consonant/*.stroke`, `vowel/*.stroke`, `overrides/*.yaff`.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+use crate::engine::Pen;
+use crate::overrides::{self, Override};
+use crate::source::{self, Diag, Shape};
+
+pub const ONSETS: [char; 19] = ['ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
+pub const VOWELS: [char; 21] = ['ㅏ', 'ㅐ', 'ㅑ', 'ㅒ', 'ㅓ', 'ㅔ', 'ㅕ', 'ㅖ', 'ㅗ', 'ㅘ', 'ㅙ', 'ㅚ', 'ㅛ', 'ㅜ', 'ㅝ', 'ㅞ', 'ㅟ', 'ㅠ', 'ㅡ', 'ㅢ', 'ㅣ'];
+pub const CODAS: [char; 27] = ['ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ', 'ㅁ', 'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
+/// vowels drawn under the onset; the others stand beside it
+pub const HORIZONTAL: [char; 5] = ['ㅗ', 'ㅛ', 'ㅜ', 'ㅠ', 'ㅡ'];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variant {
+    pub id: String,
+    pub name: String,
+    pub cell: (usize, usize),
+    pub draw: (usize, usize),
+    pub pen: Pen,
+    /// protrude the top-left corner and clip the bottom-left one
+    pub iyagi_corner: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Jamo {
+    pub file: String,
+    pub shape: Shape,
+}
+
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub name: String,
+    pub timestamp: i64,
+    pub variants: Vec<Variant>,
+    /// keyed by file stem: `ㄱ`, `ㄱ.side`, `ㅏ`
+    pub jamo: BTreeMap<String, Jamo>,
+    pub compound: BTreeMap<char, (char, char)>,
+    pub cluster: BTreeMap<char, (char, char)>,
+    pub overrides: Vec<Override>,
+}
+
+/// Project files by path relative to the project directory.
+pub type Files = BTreeMap<String, String>;
+
+fn wanted(path: &str) -> bool {
+    path == "bitkodi.toml"
+        || (path.starts_with("consonant/") || path.starts_with("vowel/")) && path.ends_with(".stroke")
+        || path.starts_with("overrides/") && path.ends_with(".yaff")
+}
+
+pub fn read_dir(dir: &Path) -> Result<Files, Diag> {
+    let mut files = Files::new();
+    let io = |path: &Path, e: std::io::Error| Diag::error(&path.display().to_string(), 1, e.to_string());
+    let manifest = dir.join("bitkodi.toml");
+    files.insert("bitkodi.toml".into(), std::fs::read_to_string(&manifest).map_err(|e| io(&manifest, e))?);
+    for sub in ["consonant", "vowel", "overrides"] {
+        let folder = dir.join(sub);
+        if sub == "overrides" && !folder.exists() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&folder).map_err(|e| io(&folder, e))? {
+            let path = entry.map_err(|e| io(&folder, e))?.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return Err(Diag::error(&path.display().to_string(), 1, "file name is not UTF-8"));
+            };
+            // macOS may hand back decomposed jamo names; ours are compatibility jamo, which do not decompose
+            let relative = format!("{sub}/{name}");
+            if wanted(&relative) {
+                files.insert(relative, std::fs::read_to_string(&path).map_err(|e| io(&path, e))?);
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, Diag> {
+    let fail = |m: String| Diag::error(&dir.display().to_string(), 1, m);
+    let out = Command::new("git").arg("-C").arg(dir).args(["-c", "core.quotepath=off"]).args(args).output().map_err(|e| fail(format!("git: {e}")))?;
+    if !out.status.success() {
+        return Err(fail(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    String::from_utf8(out.stdout).map_err(|_| fail("git output is not UTF-8".into()))
+}
+
+/// The project as committed at `rev`.
+pub fn read_git(dir: &Path, rev: &str) -> Result<Files, Diag> {
+    let mut files = Files::new();
+    for path in git(dir, &["ls-tree", "-r", "--name-only", rev, "--", "."])?.lines() {
+        if wanted(path) {
+            files.insert(path.to_string(), git(dir, &["show", &format!("{rev}:./{path}")])?);
+        }
+    }
+    if !files.contains_key("bitkodi.toml") {
+        return Err(Diag::error(&dir.display().to_string(), 1, format!("no font project at {rev}")));
+    }
+    Ok(files)
+}
+
+fn manifest_line(text: &str, needle: &str) -> usize {
+    text.lines().position(|l| l.contains(needle)).map_or(1, |i| i + 1)
+}
+
+/// Parses every file, collecting all diagnostics. `prefix` is prepended to file names in them.
+pub fn load(files: &Files, prefix: &str) -> (Option<Project>, Vec<Diag>) {
+    let mut diags = Vec::new();
+    let manifest_name = format!("{prefix}bitkodi.toml");
+    let text = files.get("bitkodi.toml").map(String::as_str).unwrap_or_default();
+    let manifest = match parse_manifest(&manifest_name, text) {
+        Ok(m) => Some(m),
+        Err(d) => {
+            diags.push(d);
+            None
+        }
+    };
+    let mut jamo = BTreeMap::new();
+    let mut overrides = Vec::new();
+    for (path, text) in files {
+        let file = format!("{prefix}{path}");
+        if let Some(stem) = path.strip_suffix(".stroke").and_then(|p| p.split_once('/')).map(|p| p.1) {
+            match source::parse(&file, text) {
+                Ok((shape, warnings)) => {
+                    diags.extend(warnings);
+                    jamo.insert(stem.to_string(), Jamo { file, shape });
+                }
+                Err(d) => diags.push(d),
+            }
+        } else if path.ends_with(".yaff") {
+            match overrides::parse(&file, text) {
+                Ok(list) => overrides.extend(list),
+                Err(d) => diags.push(d),
+            }
+        }
+    }
+    diags.extend(overrides::conflicts(&overrides));
+    let Some(mut project) = manifest else {
+        return (None, diags);
+    };
+
+    // every jamo a syllable can ask for must exist, directly or as a cluster of existing ones
+    let present = |c: char| files.keys().any(|k| *k == format!("consonant/{c}.stroke") || *k == format!("vowel/{c}.stroke"));
+    for c in ONSETS.iter().chain(&CODAS).chain(&VOWELS) {
+        let parts = project.cluster.get(c).or_else(|| project.compound.get(c)).map_or(vec![*c], |p| vec![p.0, p.1]);
+        for part in parts {
+            if !present(part) {
+                let d = Diag::error(&manifest_name, 1, format!("no source for jamo `{part}` (needed by `{c}`)"));
+                if !diags.contains(&d) {
+                    diags.push(d);
+                }
+            }
+        }
+    }
+    for o in &overrides {
+        for v in &project.variants {
+            if o.variant.as_ref().is_some_and(|id| *id != v.id) {
+                continue;
+            }
+            if o.bitmap.width > v.draw.0 || o.bitmap.height() > v.draw.1 {
+                diags.push(Diag::error(&o.file, o.line, format!("{}x{} overflows the {}x{} drawing area of variant `{}`", o.bitmap.width, o.bitmap.height(), v.draw.0, v.draw.1, v.id)));
+            }
+        }
+        if let Some(id) = &o.variant {
+            if !project.variants.iter().any(|v| v.id == *id) {
+                diags.push(Diag::error(&o.file, o.line, format!("unknown variant `{id}`")));
+            }
+        }
+    }
+    if diags.iter().any(|d| !d.warning) {
+        return (None, diags);
+    }
+    project.jamo = jamo;
+    project.overrides = overrides;
+    (Some(project), diags)
+}
+
+fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
+    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| {
+        let line = e.span().map_or(1, |s| text[..s.start].matches('\n').count() + 1);
+        Diag::error(file, line, e.message().to_string())
+    })?;
+    let fail = |needle: &str, m: String| Diag::error(file, manifest_line(text, needle), m);
+    let string = |t: &toml::Table, k: &str| t.get(k).and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| fail(k, format!("`{k}` must be a string")));
+    let number = |v: &toml::Value| v.as_integer().and_then(|v| usize::try_from(v).ok());
+    let pair = |t: &toml::Table, k: &str| -> Result<(usize, usize), Diag> {
+        t.get(k)
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 2)
+            .and_then(|a| Some((number(&a[0])?, number(&a[1])?)))
+            .ok_or_else(|| fail(k, format!("`{k}` must be [width, height]")))
+    };
+    let recipes = |k: &str| -> Result<BTreeMap<char, (char, char)>, Diag> {
+        let section = table.get(k).and_then(|v| v.as_table()).ok_or_else(|| fail(k, format!("missing [{k}]")))?;
+        section
+            .iter()
+            .map(|(name, parts)| {
+                let parts: Option<Vec<char>> = parts.as_array().map(|a| a.iter().filter_map(|p| p.as_str()?.chars().next()).collect());
+                match (name.chars().next(), parts.as_deref()) {
+                    (Some(c), Some([a, b])) => Ok((c, (*a, *b))),
+                    _ => Err(fail(name, format!("`{name}` must list two jamo"))),
+                }
+            })
+            .collect()
+    };
+    let mut variants = Vec::new();
+    for v in table.get("variant").and_then(|v| v.as_array()).ok_or_else(|| fail("variant", "missing [[variant]]".into()))? {
+        let v = v.as_table().ok_or_else(|| fail("variant", "[[variant]] must be a table".into()))?;
+        let (cell, draw, stroke) = (pair(v, "cell")?, pair(v, "draw")?, pair(v, "stroke")?);
+        let id = string(v, "id")?;
+        let gap = v.get("gap").and_then(number).ok_or_else(|| fail("gap", "`gap` must be a number".into()))?;
+        let min_gap = v.get("min_gap").and_then(number).ok_or_else(|| fail("min_gap", "`min_gap` must be a number".into()))?;
+        let at = format!("\"{id}\"");
+        if draw.0 > cell.0 || draw.1 > cell.1 {
+            return Err(fail(&at, format!("variant `{id}`: drawing area exceeds the cell")));
+        }
+        if cell.0 > 32 || cell.1 > 32 || draw.0 < 4 * stroke.0 || draw.1 < 4 * stroke.1 || stroke.0 == 0 || stroke.1 == 0 || min_gap > gap {
+            return Err(fail(&at, format!("variant `{id}`: unusable grid, stroke or gap")));
+        }
+        let iyagi_corner = match v.get("corner").map(|c| c.as_str()) {
+            None => false,
+            Some(Some("iyagi")) => true,
+            _ => return Err(fail("corner", "`corner` can only be \"iyagi\"".into())),
+        };
+        variants.push(Variant { id, name: string(v, "name")?, cell, draw, pen: Pen { tx: stroke.0, ty: stroke.1, gap, min_gap }, iyagi_corner });
+    }
+    Ok(Project {
+        name: string(&table, "name")?,
+        timestamp: table.get("timestamp").and_then(|v| v.as_integer()).ok_or_else(|| fail("timestamp", "`timestamp` must be an integer".into()))?,
+        variants,
+        jamo: BTreeMap::new(),
+        compound: recipes("compound")?,
+        cluster: recipes("cluster")?,
+        overrides: Vec::new(),
+    })
+}
