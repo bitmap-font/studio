@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, DISTINCT, TERMS};
 use crate::overrides::Target;
-use crate::project::{Jamo, Project, Variant, CODAS, HORIZONTAL, ONSETS, VOWELS};
-use crate::source::Diag;
+use crate::project::{Jamo, Project, Variant, CODAS, ONSETS, VOWELS};
+use crate::source::{Diag, Side};
 
 const KEEP: usize = 6;
 /// frame penalty per row of height difference between onset and coda
@@ -152,17 +152,17 @@ impl<'a> Pieces<'a> {
     /// Every jamo that can stand where `jamo` does, in the same box. The least distorted picks its
     /// bitmap first; a later one pays for reading the same as an earlier one.
     fn group(&mut self, jamo: char, form: Form, w: usize, h: usize) {
-        let simple = |horizontal: bool| {
+        let simple = |side: Side| {
             VOWELS
                 .iter()
                 .copied()
-                .filter(|v| !self.project.compound.contains_key(v) && HORIZONTAL.contains(v) == horizontal)
+                .filter(|v| !self.project.compound.contains_key(v) && self.project.side(*v) == side)
                 .collect::<Vec<_>>()
         };
         let peers: Vec<char> = match form {
             Form::Side | Form::Below => ONSETS.to_vec(),
             Form::Coda => CODAS.to_vec(),
-            Form::Vowel => simple(HORIZONTAL.contains(&jamo)),
+            Form::Vowel => simple(self.project.side(jamo)),
         };
         let weight = self.cache.weights.distinct;
         let mut lists: Vec<(char, Vec<Candidate>)> = peers.iter().map(|&p| (p, self.candidates(p, form, w, h))).collect();
@@ -271,16 +271,9 @@ impl<'a> Pieces<'a> {
     }
 }
 
-/// Split sizes for one vowel and coda, in pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Frame {
-    pub coda_h: usize,
-    pub coda_gap: usize,
-    pub vert_w: usize,
-    pub vert_gap: usize,
-    pub horz_h: usize,
-    pub horz_gap: usize,
-}
+/// Strip thickness and gap of each part placed before the onset, in pipeline order:
+/// coda, then up to two vowel parts. An absent part is `(0, 0)`.
+pub type Frame = [(usize, usize); 3];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -288,6 +281,57 @@ pub struct Rect {
     pub y: usize,
     pub w: usize,
     pub h: usize,
+}
+
+/// `A |+ B`: A takes a strip of `rest` on its side (or all of it when it surrounds B),
+/// and what is left, past the gap, goes to the parts after it.
+pub fn place(rest: Rect, side: Side, size: usize, gap: usize) -> Option<(Rect, Rect)> {
+    let Rect { x, y, w, h } = rest;
+    let cut = size + gap;
+    let (a, b) = match side {
+        Side::Right => (
+            Rect {
+                x: (x + w).checked_sub(size)?,
+                w: size,
+                ..rest
+            },
+            Rect { w: w.checked_sub(cut)?, ..rest },
+        ),
+        Side::Left => (
+            Rect { w: size, ..rest },
+            Rect {
+                x: x + cut,
+                w: w.checked_sub(cut)?,
+                ..rest
+            },
+        ),
+        Side::Bottom => (
+            Rect {
+                y: (y + h).checked_sub(size)?,
+                h: size,
+                ..rest
+            },
+            Rect { h: h.checked_sub(cut)?, ..rest },
+        ),
+        Side::Top => (
+            Rect { h: size, ..rest },
+            Rect {
+                y: y + cut,
+                h: h.checked_sub(cut)?,
+                ..rest
+            },
+        ),
+        Side::Around => (
+            rest,
+            Rect {
+                x: x + cut,
+                y: y + cut,
+                w: w.checked_sub(2 * cut)?,
+                h: h.checked_sub(2 * cut)?,
+            },
+        ),
+    };
+    (a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0).then_some((a, b))
 }
 
 #[derive(Debug)]
@@ -301,163 +345,143 @@ pub struct FrameChoice {
     pub others: Vec<(Frame, f64)>,
 }
 
-struct Slots {
-    vert: Option<char>,
-    horz: Option<char>,
-}
-
 impl Project {
-    fn slots(&self, vowel: char) -> Slots {
-        match self.compound.get(&vowel) {
-            Some(&(h, v)) => Slots { vert: Some(v), horz: Some(h) },
-            None if HORIZONTAL.contains(&vowel) => Slots { vert: None, horz: Some(vowel) },
-            None => Slots { vert: Some(vowel), horz: None },
-        }
+    /// A vowel as the parts of its pipeline: one, or two for a compound vowel.
+    fn vowel_parts(&self, vowel: char) -> Vec<char> {
+        self.compound.get(&vowel).map_or(vec![vowel], |p| vec![p.0, p.1])
     }
-    fn rest(&self, jamo: char) -> Option<[f64; 4]> {
-        let j = &self.jamo[&jamo.to_string()];
-        j.shape
-            .rest
-            .map(|[x, y, w, h]| [x / j.shape.width, y / j.shape.height, w / j.shape.width, h / j.shape.height])
+    /// The jamo whose `rest` speaks for a part: the first of a cluster.
+    fn head(&self, jamo: char) -> char {
+        self.cluster.get(&jamo).map_or(jamo, |p| p.0)
+    }
+    fn rest(&self, jamo: char) -> [f64; 4] {
+        let shape = &self.jamo[&self.head(jamo).to_string()].shape;
+        let [x, y, w, h] = shape.rest.expect("loading requires `rest` on every part that precedes another");
+        [x / shape.width, y / shape.height, w / shape.width, h / shape.height]
+    }
+    pub fn side(&self, jamo: char) -> Side {
+        let shape = &self.jamo[&self.head(jamo).to_string()].shape;
+        shape.side().expect("loading requires a direction")
     }
 }
 
-/// The boxes of coda, vertical vowel, horizontal vowel and onset, in pipeline order.
-fn boxes(project: &Project, variant: &Variant, slots: &Slots, coda: Option<char>, f: Frame) -> Option<[Option<Rect>; 4]> {
+/// The parts before the onset: coda first, then the vowel.
+fn stages(project: &Project, vowel: char, coda: Option<char>) -> [Option<char>; 3] {
+    let v = project.vowel_parts(vowel);
+    [coda, Some(v[0]), v.get(1).copied()]
+}
+
+/// The box of every stage, and of the onset in what they leave over.
+fn boxes(project: &Project, variant: &Variant, stages: [Option<char>; 3], f: Frame) -> Option<([Option<Rect>; 3], Rect)> {
     let (width, height) = variant.draw;
     let inset = |share: f64| (share * width as f64).round() as usize;
-    // a lone horizontal vowel narrows the parts stacked with it
-    let side = match (slots.vert, slots.horz) {
-        (None, Some(h)) => inset(project.rest(h).map_or(0.0, |r| r[0])),
-        _ => 0,
+    // a vowel that only lies below narrows the parts stacked with it by the margins of its `rest`
+    let vowels = || stages[1..].iter().flatten();
+    let side = match vowels().all(|&v| matches!(project.side(v), Side::Bottom | Side::Top)) {
+        true => vowels().map(|&v| inset(project.rest(v)[0])).max().unwrap_or(0),
+        false => 0,
     };
-    // the space the parts placed so far have left
     let mut rest = Rect { x: 0, y: 0, w: width, h: height };
-    let coda_box = match coda {
-        Some(c) => {
-            let cluster_first = project.cluster.get(&c).map_or(c, |p| p.0);
-            let left = if side > 0 { side } else { inset(project.rest(cluster_first).map_or(0.0, |r| r[0])) };
-            let b = Rect {
-                x: left,
-                y: height.checked_sub(f.coda_h)?,
-                w: width.checked_sub(left + side)?,
-                h: f.coda_h,
-            };
-            rest.h = rest.h.checked_sub(f.coda_h + f.coda_gap)?;
-            Some(b)
+    let mut placed = [None; 3];
+    for (i, jamo) in stages.into_iter().enumerate() {
+        let Some(jamo) = jamo else { continue };
+        let (mut a, left_over) = place(rest, project.side(jamo), f[i].0, f[i].1)?;
+        if i == 0 {
+            // the coda keeps its own side margin when nothing narrows the syllable
+            let left = if side > 0 { side } else { inset(project.rest(jamo)[0]) };
+            a.x += left;
+            a.w = a.w.checked_sub(left + side)?;
         }
-        None => None,
-    };
-    let vert_box = match slots.vert {
-        Some(_) => {
-            rest.w = rest.w.checked_sub(f.vert_w + f.vert_gap)?;
-            Some(Rect {
-                x: width - f.vert_w,
-                y: rest.y,
-                w: f.vert_w,
-                h: rest.h,
-            })
-        }
-        None => None,
-    };
+        rest = left_over;
+        placed[i] = Some(a);
+    }
     rest.x += side;
-    rest.w = rest.w.checked_sub(2 * side)?;
-    let horz_box = match slots.horz {
-        Some(_) => {
-            let w = if slots.vert.is_some() { rest.w } else { width };
-            let x = if slots.vert.is_some() { rest.x } else { 0 };
-            let y = (rest.y + rest.h).checked_sub(f.horz_h)?;
-            rest.h = rest.h.checked_sub(f.horz_h + f.horz_gap)?;
-            Some(Rect { x, y, w, h: f.horz_h })
-        }
-        None => None,
-    };
-    (rest.w > 0 && rest.h > 0).then_some([coda_box, vert_box, horz_box, Some(rest)])
+    rest.w = rest.w.checked_sub(2 * side).filter(|w| *w > 0)?;
+    Some((placed, rest))
 }
 
-fn onset_form(slots: &Slots) -> Form {
-    if slots.horz.is_none() {
-        Form::Side
-    } else {
+fn onset_form(project: &Project, stages: [Option<char>; 3]) -> Form {
+    let lies_below = |v: &char| matches!(project.side(*v), Side::Bottom | Side::Top);
+    if stages[1..].iter().flatten().any(lies_below) {
         Form::Below
+    } else {
+        Form::Side
     }
 }
 
-fn frame_penalty(project: &Project, weights: Weights, variant: &Variant, slots: &Slots, coda: Option<char>, f: Frame) -> f64 {
+/// The share of the canvas along its strip that a part asks for, from its `rest`.
+fn wanted(project: &Project, jamo: char) -> f64 {
+    let rest = project.rest(jamo);
+    match project.side(jamo) {
+        Side::Left | Side::Right => 1.0 - rest[2],
+        Side::Top | Side::Bottom => 1.0 - rest[3],
+        Side::Around => (1.0 - rest[2]) / 2.0,
+    }
+}
+
+fn extent(variant: &Variant, side: Side) -> (usize, usize) {
+    match side {
+        Side::Left | Side::Right => (variant.draw.0, variant.pen.tx),
+        Side::Top | Side::Bottom | Side::Around => (variant.draw.1, variant.pen.ty),
+    }
+}
+
+fn frame_penalty(project: &Project, weights: Weights, variant: &Variant, stages: [Option<char>; 3], f: Frame) -> f64 {
     let pen = variant.pen;
     let gap = |g: usize| {
         let squeeze = 1.5 * weights.squeeze * (pen.gap - g.min(pen.gap)) as f64;
         squeeze + weights.merge * pen.min_gap.saturating_sub(g) as f64
     };
-    // preferred shares come from the `rest` rectangles of the sources
-    let share = |got: usize, of: usize, jamo: char, axis: usize| {
-        let want = 1.0 - project.rest(jamo).map_or(0.5, |r| r[axis]);
-        weights.proportion * (got as f64 / of as f64 - want).powi(2)
-    };
-    let mut total = 0.0;
-    if let Some(c) = coda {
-        let first = project.cluster.get(&c).map_or(c, |p| p.0);
-        total += gap(f.coda_gap) + share(f.coda_h, variant.draw.1, first, 3);
-    }
-    if let Some(v) = slots.vert {
-        total += gap(f.vert_gap) + share(f.vert_w, variant.draw.0, v, 2);
-    }
-    if let Some(h) = slots.horz {
-        total += gap(f.horz_gap) + share(f.horz_h, variant.draw.1, h, 3);
-    }
-    total
+    stages
+        .into_iter()
+        .zip(f)
+        .filter_map(|(jamo, size)| Some((jamo?, size)))
+        .map(|(jamo, (size, g))| {
+            let got = size as f64 / extent(variant, project.side(jamo)).0 as f64;
+            gap(g) + weights.proportion * (got - wanted(project, jamo)).powi(2)
+        })
+        .sum()
 }
 
-fn choose_frame(pieces: &mut Pieces, vowel: char, coda: Option<char>) -> Option<FrameChoice> {
+fn choose_frame(pieces: &mut Pieces, stages: [Option<char>; 3]) -> Option<FrameChoice> {
     let project = pieces.project;
     let variant = pieces.variant;
     let pen = variant.pen;
-    let slots = project.slots(vowel);
-    let (width, height) = variant.draw;
-    // only sizes near the preferred share are worth trying
-    let range = |used: bool, jamo: Option<char>, axis: usize, of: usize, min: usize, spread: usize| -> Vec<usize> {
-        let Some(jamo) = jamo.filter(|_| used) else { return vec![0] };
-        let want = ((1.0 - project.rest(jamo).map_or(0.5, |r| r[axis])) * of as f64).round() as usize;
-        (want.saturating_sub(spread).max(min)..=(want + spread).min(of)).collect()
-    };
-    let gaps = |used: bool| if used { (0..=pen.gap).rev().collect::<Vec<_>>() } else { vec![0] };
-    let first_coda = coda.map(|c| project.cluster.get(&c).map_or(c, |p| p.0));
-    let form = onset_form(&slots);
-    let big = width / 8;
+    let big = variant.draw.0 / 8;
+    // only sizes near the preferred share are worth trying, wider gaps first
+    let options: Vec<Vec<(usize, usize)>> = stages
+        .into_iter()
+        .enumerate()
+        .map(|(i, jamo)| {
+            let Some(jamo) = jamo else { return vec![(0, 0)] };
+            let (of, min) = extent(variant, project.side(jamo));
+            let want = (wanted(project, jamo) * of as f64).round() as usize;
+            let spread = if i == 0 { 2 * big } else { big + 1 };
+            let sizes = want.saturating_sub(spread).max(min)..=(want + spread).min(of);
+            sizes.flat_map(|size| (0..=pen.gap).rev().map(move |gap| (size, gap))).collect()
+        })
+        .collect();
+    let form = onset_form(project, stages);
 
     let mut all: Vec<(Frame, f64, f64)> = Vec::new();
-    for coda_h in range(coda.is_some(), first_coda, 3, height, pen.ty, 2 * big) {
-        for coda_gap in gaps(coda.is_some()) {
-            for vert_w in range(slots.vert.is_some(), slots.vert, 2, width, pen.tx, big + 1) {
-                for vert_gap in gaps(slots.vert.is_some()) {
-                    for horz_h in range(slots.horz.is_some(), slots.horz, 3, height, pen.ty, big + 1) {
-                        for horz_gap in gaps(slots.horz.is_some()) {
-                            let frame = Frame {
-                                coda_h,
-                                coda_gap,
-                                vert_w,
-                                vert_gap,
-                                horz_h,
-                                horz_gap,
-                            };
-                            let Some(boxes) = boxes(project, variant, &slots, coda, frame) else { continue };
-                            let mut penalty = frame_penalty(project, pieces.cache.weights, variant, &slots, coda, frame);
-                            if coda.is_some() {
-                                // onset and coda of one syllable should be about the same height
-                                penalty += BALANCE * boxes[3].unwrap().h.abs_diff(frame.coda_h) as f64;
-                            }
-                            let mut shared = penalty;
-                            for (jamo, b, form) in [(coda, boxes[0], Form::Coda), (slots.vert, boxes[1], Form::Vowel), (slots.horz, boxes[2], Form::Vowel)] {
-                                if let (Some(j), Some(b)) = (jamo, b) {
-                                    shared += pieces.get(j, form, b.w, b.h).cost();
-                                }
-                            }
-                            let onset = boxes[3].unwrap();
-                            let onsets = pieces.onset_sum(form, onset.w, onset.h);
-                            all.push((frame, penalty, onsets + ONSETS.len() as f64 * shared));
-                        }
+    for &first in &options[0] {
+        for &second in &options[1] {
+            for &third in &options[2] {
+                let frame = [first, second, third];
+                let Some((placed, onset)) = boxes(project, variant, stages, frame) else { continue };
+                let mut penalty = frame_penalty(project, pieces.cache.weights, variant, stages, frame);
+                if stages[0].is_some() {
+                    // onset and coda of one syllable should be about the same height
+                    penalty += BALANCE * onset.h.abs_diff(frame[0].0) as f64;
+                }
+                let mut shared = penalty;
+                for (i, (jamo, b)) in stages.into_iter().zip(placed).enumerate() {
+                    if let (Some(j), Some(b)) = (jamo, b) {
+                        shared += pieces.get(j, if i == 0 { Form::Coda } else { Form::Vowel }, b.w, b.h).cost();
                     }
                 }
+                let onsets = pieces.onset_sum(form, onset.w, onset.h);
+                all.push((frame, penalty, onsets + ONSETS.len() as f64 * shared));
             }
         }
     }
@@ -506,7 +530,7 @@ fn typeset_variant(project: &Project, variant: &Variant, cache: &Cache) -> Resul
     let mut glyphs = Vec::with_capacity(11172);
     for c in syllables() {
         let (onset, vowel, coda) = decompose(c);
-        let slots = project.slots(vowel);
+        let stages = stages(project, vowel, coda);
         let fail = |what: String| {
             Diag::error(
                 &project.jamo[&onset.to_string()].file,
@@ -517,18 +541,21 @@ fn typeset_variant(project: &Project, variant: &Variant, cache: &Cache) -> Resul
         let frame = match frames.entry((vowel, coda)) {
             Entry::Occupied(e) => e.get().clone(),
             Entry::Vacant(e) => {
-                let choice = choose_frame(&mut pieces, vowel, coda).ok_or_else(|| fail("no frame fits the drawing area".into()))?;
+                let choice = choose_frame(&mut pieces, stages).ok_or_else(|| fail("no frame fits the drawing area".into()))?;
                 e.insert(Arc::new(choice)).clone()
             }
         };
-        let places = boxes(project, variant, &slots, coda, frame.frame).expect("a chosen frame has boxes");
+        let (placed, onset_box) = boxes(project, variant, stages, frame.frame).expect("a chosen frame has boxes");
         let mut bitmap = Bitmap::new(variant.draw.0, variant.draw.1);
         let mut parts = Vec::new();
         let mut score = -frame.penalty;
         let mut corners = (Vec::new(), Vec::new());
-        let jamo = [(coda, Form::Coda), (slots.vert, Form::Vowel), (slots.horz, Form::Vowel), (Some(onset), onset_form(&slots))];
-        for ((jamo, form), place) in jamo.into_iter().zip(places) {
-            let (Some(jamo), Some(r)) = (jamo, place) else { continue };
+        let before = stages
+            .into_iter()
+            .zip(placed)
+            .enumerate()
+            .filter_map(|(i, (j, r))| Some((j?, if i == 0 { Form::Coda } else { Form::Vowel }, r?)));
+        for (jamo, form, r) in before.chain([(onset, onset_form(project, stages), onset_box)]) {
             let piece = pieces.get(jamo, form, r.w, r.h);
             let drawn = piece.bitmap().ok_or_else(|| fail(format!("`{jamo}` does not fit {}x{}", r.w, r.h)))?;
             bitmap.blit(drawn, r.x, r.y);

@@ -101,12 +101,12 @@ fn piece_json(project: &Project, font: &Font, piece: &Arc<Piece>) -> Value {
 }
 
 fn frame_text(f: &Frame) -> String {
-    let mut parts = Vec::new();
-    for (name, size, gap) in [("받침", f.coda_h, f.coda_gap), ("세로모음", f.vert_w, f.vert_gap), ("가로모음", f.horz_h, f.horz_gap)] {
-        if size > 0 {
-            parts.push(format!("{name} {size}px(간격 {gap})"));
-        }
-    }
+    let parts: Vec<String> = ["받침", "모음", "모음 둘째"]
+        .iter()
+        .zip(f)
+        .filter(|(_, (size, _))| *size > 0)
+        .map(|(name, (size, gap))| format!("{name} {size}px(간격 {gap})"))
+        .collect();
     parts.join(" · ")
 }
 

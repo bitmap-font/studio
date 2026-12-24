@@ -44,6 +44,17 @@ pub enum Stroke {
     Ellipse(Point, Point),
 }
 
+/// Where a part sits relative to the rectangle it leaves for the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    /// the next part goes inside, as in 回
+    Around,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shape {
     pub width: f64,
@@ -51,6 +62,26 @@ pub struct Shape {
     /// `[x, y, w, h]` left over for the next part.
     pub rest: Option<[f64; 4]>,
     pub strokes: Vec<Stroke>,
+}
+
+impl Shape {
+    /// Read off `rest`: a margin on all four sides surrounds the next part. Otherwise the part sits on
+    /// the widest margin that has none opposite; matching margins on opposite sides are only insets.
+    pub fn side(&self) -> Option<Side> {
+        let [x, y, w, h] = self.rest?;
+        let left = x / self.width;
+        let right = (self.width - x - w) / self.width;
+        let top = y / self.height;
+        let bottom = (self.height - y - h) / self.height;
+        if [left, right, top, bottom].iter().all(|m| *m > 0.0) {
+            return Some(Side::Around);
+        }
+        [(left, right, Side::Left), (right, left, Side::Right), (top, bottom, Side::Top), (bottom, top, Side::Bottom)]
+            .into_iter()
+            .filter(|(margin, opposite, _)| *margin > 0.0 && *opposite == 0.0)
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|m| m.2)
+    }
 }
 
 pub fn parse(file: &str, text: &str) -> Result<(Shape, Vec<Diag>), Diag> {

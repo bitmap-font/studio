@@ -17,9 +17,6 @@ pub const VOWELS: [char; 21] = [
 pub const CODAS: [char; 27] = [
     'ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ', 'ㅁ', 'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ',
 ];
-/// vowels drawn under the onset; the others stand beside it
-pub const HORIZONTAL: [char; 5] = ['ㅗ', 'ㅛ', 'ㅜ', 'ㅠ', 'ㅡ'];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Variant {
     pub id: String,
@@ -188,6 +185,19 @@ pub fn load(files: &Files, prefix: &str) -> (Option<Project>, Vec<Diag>) {
         if let Some(id) = &o.variant {
             if !project.variants.iter().any(|v| v.id == *id) {
                 diags.push(Diag::error(&o.file, o.line, format!("unknown variant `{id}`")));
+            }
+        }
+    }
+    // a part placed before another has to say on which side of the rest it sits
+    let leading = VOWELS.iter().flat_map(|v| project.compound.get(v).map_or(vec![*v], |p| vec![p.0, p.1]));
+    let leading = leading.chain(CODAS.iter().map(|c| project.cluster.get(c).map_or(*c, |p| p.0)));
+    for c in leading {
+        if let Some(j) = jamo.get(&c.to_string()) {
+            if j.shape.side().is_none() {
+                let d = Diag::error(&j.file, 1, "needs `rest = [x, y, w, h]` with a margin that says where this part sits");
+                if !diags.contains(&d) {
+                    diags.push(d);
+                }
             }
         }
     }
