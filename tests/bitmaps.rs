@@ -70,3 +70,22 @@ fn vowels_of_the_wide_variant_stay_more_than_eight_pixels_apart() {
     }
     assert!(report.is_empty(), "{report}");
 }
+
+/// ㄸ drawn as one shape with ticks reads as ㄷ: the two must stay apart by more than a few pixels.
+#[test]
+fn the_initial_pair_of_digeut_stays_apart_from_the_single_one() {
+    let (_, fonts) = load();
+    let font = variant(&fonts, "8x2");
+    let by_parts: HashMap<_, _> = font.glyphs.iter().map(|g| (decompose(g.char), g)).collect();
+    let near: Vec<String> = font
+        .glyphs
+        .iter()
+        .filter_map(|g| {
+            let (o, v, c) = decompose(g.char);
+            let pair = by_parts[&((o == 'ㄷ').then_some('ㄸ')?, v, c)];
+            let apart: u32 = g.bitmap.rows.iter().zip(&pair.bitmap.rows).map(|(a, b)| (a ^ b).count_ones()).sum();
+            (apart < 5).then(|| format!("{}{}:{apart}", g.char, pair.char))
+        })
+        .collect();
+    assert!(near.is_empty(), "ㄷ/ㄸ: {} pairs, e.g. {:?}", near.len(), &near[..near.len().min(8)]);
+}

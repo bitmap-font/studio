@@ -27,8 +27,8 @@ const ALIKE: f64 = 20.0;
 /// how many pixels apart still counts as alike
 const NEAR: u32 = 8;
 
-/// source hash, box width, box height, pen, neighbour
-type RenderKey = (u64, usize, usize, Pen, Neighbor);
+/// source hash, box width, box height, pen, neighbour, half of a pair
+type RenderKey = (u64, usize, usize, Pen, Neighbor, bool);
 
 /// Engine results survive reloads, so only edited sources are degraded again.
 #[derive(Default)]
@@ -51,12 +51,14 @@ fn hash(jamo: &Jamo) -> u64 {
 
 impl Cache {
     /// `source` is the hash of `jamo`'s strokes.
-    fn render(&self, jamo: &Jamo, source: u64, w: usize, h: usize, pen: Pen, neighbor: Neighbor) -> Arc<Vec<Candidate>> {
-        let key = (source, w, h, pen, neighbor);
+    #[allow(clippy::too_many_arguments)]
+    fn render(&self, jamo: &Jamo, source: u64, w: usize, h: usize, pen: Pen, neighbor: Neighbor, half: bool) -> Arc<Vec<Candidate>> {
+        let key = (source, w, h, pen, neighbor, half);
         if let Some(found) = self.made.lock().unwrap().get(&key) {
             return found.clone();
         }
-        let made = Arc::new(engine::render(&jamo.shape, w, h, pen, neighbor, &self.weights, KEEP));
+        let render = if half { engine::render_half } else { engine::render };
+        let made = Arc::new(render(&jamo.shape, w, h, pen, neighbor, &self.weights, KEEP));
         self.made.lock().unwrap().insert(key, made.clone());
         made
     }
@@ -148,17 +150,17 @@ impl<'a> Pieces<'a> {
         }
     }
 
-    /// Engine candidates for a single (not clustered) jamo.
-    fn single(&self, jamo: char, form: Form, w: usize, h: usize) -> Arc<Vec<Candidate>> {
+    /// Engine candidates for a single jamo, standing alone or as a `half` of a pair.
+    fn single(&self, jamo: char, form: Form, w: usize, h: usize, half: bool) -> Arc<Vec<Candidate>> {
         let own = source(self.project, jamo, form);
         let hash = self.hashes[&std::ptr::from_ref(own)];
-        self.cache.render(own, hash, w, h, self.variant.pen, form.neighbor())
+        self.cache.render(own, hash, w, h, self.variant.pen, form.neighbor(), half)
     }
 
     fn candidates(&self, jamo: char, form: Form, w: usize, h: usize) -> Vec<Candidate> {
         match self.project.cluster.get(&jamo) {
             Some(&parts) => self.cluster(parts, form, w, h),
-            None => self.single(jamo, form, w, h).as_ref().clone(),
+            None => self.single(jamo, form, w, h, false).as_ref().clone(),
         }
     }
 
@@ -265,7 +267,7 @@ impl<'a> Pieces<'a> {
                 };
                 // where the right half starts
                 let Some(start) = left.checked_add_signed(spacing) else { continue };
-                let (a, b) = (self.single(parts.0, form, left, h), self.single(parts.1, form, right, h));
+                let (a, b) = (self.single(parts.0, form, left, h, true), self.single(parts.1, form, right, h, true));
                 let (Some(a), Some(b)) = (a.first(), b.first()) else { continue };
                 let mut terms = [0.0; TERMS.len()];
                 for (i, t) in terms.iter_mut().enumerate() {
@@ -303,7 +305,13 @@ impl<'a> Pieces<'a> {
                     .collect();
                 // one upright or slant drawn for both halves shows both of them
                 let shared = |i: usize, j: usize| (i < a.strokes.len()) != (j < a.strokes.len()) && ways[i] == ways[j] && ways[i].is_some();
-                let unseen = engine::invisible(&strokes, &bitmap, &carried, shared).saturating_sub(a.invisible + b.invisible);
+                let mut unseen = engine::invisible(&strokes, &bitmap, &carried, shared).saturating_sub(a.invisible + b.invisible);
+                // judged on the pair as it lands in the box; the seam must not pass two solid halves
+                // off as a part with an inside
+                let ink = |m: &Bitmap| m.rows.iter().map(|r| r.count_ones() as usize).sum::<usize>();
+                let solid = ink(&a.bitmap) == a.bitmap.width * h && ink(&b.bitmap) == b.bitmap.width * h;
+                let inside = if solid { 0 } else { w * h - ink(&bitmap) };
+                unseen = unseen.max(engine::blotted(strokes.len(), inside, pen).saturating_sub(a.invisible + b.invisible));
                 if engine::thick(pen) {
                     terms[LOST] += weights.drop * unseen as f64;
                 }

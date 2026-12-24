@@ -166,6 +166,17 @@ const SEVERITY: f64 = 30.0;
 /// picture that is merely hard to read.
 const INVISIBLE: f64 = 3000.0;
 
+/// How many of a part's `strokes` count as unseen because the part is one blot: with a thick pen
+/// and less than one dot of it blank (`inside` pixels), no more than one stroke is seen, whichever
+/// pixels each of them painted.
+pub fn blotted(strokes: usize, inside: usize, pen: Pen) -> usize {
+    if thick(pen) && inside < pen.tx * pen.ty {
+        strokes.saturating_sub(1)
+    } else {
+        0
+    }
+}
+
 /// Whether the variant has strokes that could be thinned at all.
 pub fn thick(pen: Pen) -> bool {
     pen.tx > 1 || pen.ty > 1
@@ -528,9 +539,20 @@ fn forks(sk: &Skeleton) -> Vec<(Vertex, Vertex)> {
 /// All distinct bitmaps for `shape` in a `width`x`height` box, best first, at most `keep`.
 /// An empty result means a stroke does not fit the box at all.
 pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Neighbor, weights: &Weights, keep: usize) -> Vec<Candidate> {
+    degrade(shape, width, height, pen, neighbor, weights, keep, false)
+}
+
+/// Like [`render`], for one half of a consonant pair: whether the pair is a blot (see [`blotted`])
+/// is judged on the two halves together.
+pub fn render_half(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Neighbor, weights: &Weights, keep: usize) -> Vec<Candidate> {
+    degrade(shape, width, height, pen, neighbor, weights, keep, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn degrade(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Neighbor, weights: &Weights, keep: usize, half: bool) -> Vec<Candidate> {
     // a pen of one pixel has no room to keep every stroke: there an unseen one is only counted,
     // since buying it back makes syllables look alike
-    let mut found = render_with(shape, width, height, pen, pen, neighbor, weights, keep);
+    let mut found = render_with(shape, width, height, pen, pen, neighbor, weights, keep, half);
     let upright = shape.strokes.iter().any(|s| match s {
         Stroke::Segment(a, b) => a.0 == b.0,
         Stroke::Ellipse(..) => true,
@@ -546,7 +568,7 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
     }
     for (thin, penalty, note) in lighter {
         // the whole part is thinned: its last resort penalty is replaced, not added to
-        for mut c in render_with(shape, width, height, thin, pen, neighbor, weights, keep) {
+        for mut c in render_with(shape, width, height, thin, pen, neighbor, weights, keep, half) {
             let before = c.terms[LAST_RESORT];
             c.terms[THIN] += penalty;
             c.terms[LAST_RESORT] = last_resort(&c.terms, shape.strokes.len(), pen, c.abutting, c.invisible, weights);
@@ -570,7 +592,7 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
 /// `demand` is the variant's pen, not the one drawing: a thick variant's parts keep its demands
 /// when tried with a thinner pen.
 #[allow(clippy::too_many_arguments)]
-fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, demand: Pen, neighbor: Neighbor, weights: &Weights, keep: usize) -> Vec<Candidate> {
+fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, demand: Pen, neighbor: Neighbor, weights: &Weights, keep: usize, half: bool) -> Vec<Candidate> {
     let sk = skeleton(shape);
     let every_stroke = thick(demand);
     // a blank smaller than one dot of the pen is no inside the eye finds
@@ -976,11 +998,9 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, demand: Pen
                     terms[COUNTER] = w.counter * lost as f64;
 
                     let mut invisible = invisible(&strokes, &bitmap, &carried, |_, _| false);
-                    // a part with no inside is one blot: no more than one of its strokes is seen,
-                    // whichever pixels each of them painted
-                    let ink: u32 = bitmap.rows.iter().map(|r| r.count_ones()).sum();
-                    if every_stroke && width * height - (ink as usize) < dot {
-                        invisible = invisible.max(shape.strokes.len() - 1);
+                    if !half {
+                        let ink: u32 = bitmap.rows.iter().map(|r| r.count_ones()).sum();
+                        invisible = invisible.max(blotted(shape.strokes.len(), width * height - ink as usize, demand));
                     }
                     // a line left out on purpose has already paid as a drop
                     let dropped: usize = choice
