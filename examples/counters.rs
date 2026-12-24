@@ -13,7 +13,7 @@ use bitkodi::check::check_dir;
 /// How many closed shapes a jamo has (ㅂ counts its lower box).
 fn closed_shapes(jamo: char) -> usize {
     match jamo {
-        'ㅁ' | 'ㅂ' | 'ㅇ' | 'ㅍ' | 'ㅎ' | 'ㄻ' | 'ㄼ' | 'ㄿ' | 'ㅀ' | 'ㅄ' => 1,
+        'ㅁ' | 'ㅂ' | 'ㅇ' | 'ㅍ' | 'ㅎ' | 'ㄻ' | 'ㄼ' | 'ㄿ' | 'ㄶ' | 'ㅀ' | 'ㅄ' => 1,
         'ㅃ' => 2,
         _ => 0,
     }
