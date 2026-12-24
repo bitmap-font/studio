@@ -19,8 +19,10 @@ fn closed_shapes(jamo: char) -> usize {
     }
 }
 
-/// Blank regions of the box that do not reach its edge.
-fn holes(filled: &dyn Fn(usize, usize) -> bool, w: usize, h: usize) -> usize {
+/// Blank regions of the box that do not reach its edge. With `eared`, only regions that sit in a
+/// lower box count: some row above the ceiling has both walls inked and a blank between them.
+/// Without it a ㅂ drawn as ㅁ would pass.
+fn holes(filled: &dyn Fn(usize, usize) -> bool, w: usize, h: usize, eared: bool) -> usize {
     let mut seen = vec![false; w * h];
     let mut count = 0;
     for start in 0..w * h {
@@ -28,10 +30,12 @@ fn holes(filled: &dyn Fn(usize, usize) -> bool, w: usize, h: usize) -> usize {
             continue;
         }
         let (mut stack, mut outside) = (vec![start], false);
+        let (mut left, mut right, mut top) = (w, 0, h);
         seen[start] = true;
         while let Some(at) = stack.pop() {
             let (x, y) = (at % w, at / w);
             outside |= x == 0 || y == 0 || x == w - 1 || y == h - 1;
+            (left, right, top) = (left.min(x), right.max(x), top.min(y));
             let around = [(x > 0).then(|| at - 1), (x + 1 < w).then(|| at + 1), (y > 0).then(|| at - w), (y + 1 < h).then(|| at + w)];
             for next in around.into_iter().flatten() {
                 if !seen[next] && !filled(next % w, next / w) {
@@ -40,7 +44,8 @@ fn holes(filled: &dyn Fn(usize, usize) -> bool, w: usize, h: usize) -> usize {
                 }
             }
         }
-        count += usize::from(!outside);
+        let ears = || (0..top.saturating_sub(1)).any(|y| filled(left - 1, y) && filled(right + 1, y) && (left..=right).any(|x| !filled(x, y)));
+        count += usize::from(!outside && (!eared || ears()));
     }
     count
 }
@@ -60,7 +65,8 @@ fn main() {
             let mut lost = Vec::new();
             for (r, piece) in &g.parts {
                 let filled = |x: usize, y: usize| g.bitmap.get(r.x + x, r.y + y);
-                if holes(&filled, r.w, r.h) < closed_shapes(piece.jamo) {
+                let eared = matches!(piece.jamo, 'ㅂ' | 'ㅃ' | 'ㄼ' | 'ㅄ');
+                if holes(&filled, r.w, r.h, eared) < closed_shapes(piece.jamo) {
                     lost.push(format!("{} {} {}x{}", piece.jamo, piece.form.name(), r.w, r.h));
                     *kinds.entry((piece.jamo, piece.form.name(), r.w, r.h)).or_default() += 1;
                 }
@@ -73,7 +79,7 @@ fn main() {
         std::fs::write(out.join(format!("closed-{}.txt", font.variant.id)), list).unwrap();
         println!("variant {}: {syllables} syllables lost an inside (out/closed-{}.txt)", font.variant.id, font.variant.id);
         let mut kinds: Vec<_> = kinds.into_iter().collect();
-        kinds.sort_by(|a, b| b.1.cmp(&a.1));
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
         for ((jamo, form, w, h), n) in kinds.iter().take(14) {
             println!("    {jamo} {form} {w}x{h}: {n}");
         }

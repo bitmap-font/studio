@@ -428,9 +428,11 @@ fn extent(variant: &Variant, side: Side) -> (usize, usize) {
 
 fn frame_penalty(project: &Project, weights: Weights, variant: &Variant, stages: [Option<char>; 3], f: Frame) -> f64 {
     let pen = variant.pen;
-    let gap = |g: usize| {
+    let gap = |g: usize, side: Side| {
         let squeeze = 1.5 * weights.squeeze * (pen.gap - g.min(pen.gap)) as f64;
-        squeeze + weights.merge * pen.min_gap.saturating_sub(g) as f64
+        // jamo standing side by side must not touch, whatever a crowded part may do inside
+        let least = if matches!(side, Side::Left | Side::Right) { pen.min_gap.max(1) } else { pen.min_gap };
+        squeeze + weights.merge * least.saturating_sub(g) as f64
     };
     stages
         .into_iter()
@@ -438,7 +440,7 @@ fn frame_penalty(project: &Project, weights: Weights, variant: &Variant, stages:
         .filter_map(|(jamo, size)| Some((jamo?, size)))
         .map(|(jamo, (size, g))| {
             let got = size as f64 / extent(variant, project.side(jamo)).0 as f64;
-            gap(g) + weights.proportion * (got - wanted(project, jamo)).powi(2)
+            gap(g, project.side(jamo)) + weights.proportion * (got - wanted(project, jamo)).powi(2)
         })
         .sum()
 }

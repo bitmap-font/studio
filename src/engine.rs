@@ -78,6 +78,12 @@ pub struct Weights {
     pub symmetry: f64,
     pub blot: f64,
     pub broken: f64,
+    /// per enclosed blank or diagonal fork of the source that the bitmap no longer shows
+    pub counter: f64,
+    /// added to `thin` for a stroke away from the neighbor side
+    pub thin_inner: f64,
+    /// drawing the vertical strokes one pixel wide
+    pub thin_vertical: f64,
     pub distinct: f64,
 }
 
@@ -96,12 +102,15 @@ impl Default for Weights {
             symmetry: 0.5,
             blot: 2.0,
             broken: 4.0,
-            distinct: 4.0,
+            counter: 12.0,
+            thin_inner: 0.8,
+            thin_vertical: 3.5,
+            distinct: 16.0,
         }
     }
 }
 
-pub const TERMS: [&str; 11] = [
+pub const TERMS: [&str; 12] = [
     "proportion",
     "squeeze",
     "straddle",
@@ -112,6 +121,7 @@ pub const TERMS: [&str; 11] = [
     "hidden",
     "blot",
     "broken",
+    "counter",
     "distinct",
 ];
 const PROPORTION: usize = 0;
@@ -124,7 +134,8 @@ const SHORTEN: usize = 6;
 const HIDDEN: usize = 7;
 const BLOT: usize = 8;
 const BROKEN: usize = 9;
-pub const DISTINCT: usize = 10;
+const COUNTER: usize = 10;
+pub const DISTINCT: usize = 11;
 
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -144,6 +155,8 @@ enum Line {
     Paint,
     Drop,
     Thin,
+    /// thinned although no other part is on this side
+    ThinInner,
     Straddle,
 }
 
@@ -327,9 +340,93 @@ fn source_components(sk: &Skeleton) -> usize {
     group.len()
 }
 
+/// Number of blank regions that do not reach the edge of the bitmap.
+fn holes(b: &Bitmap) -> usize {
+    let mut seen = Bitmap::new(b.width, b.height());
+    let mut count = 0;
+    for y in 0..b.height() {
+        for x in 0..b.width {
+            if b.get(x, y) || seen.get(x, y) {
+                continue;
+            }
+            let mut open = false;
+            let mut stack = vec![(x, y)];
+            seen.set(x, y);
+            while let Some((x, y)) = stack.pop() {
+                open |= x == 0 || y == 0 || x + 1 == b.width || y + 1 == b.height();
+                let next = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
+                for (nx, ny) in next {
+                    if nx < b.width && ny < b.height() && !b.get(nx, ny) && !seen.get(nx, ny) {
+                        seen.set(nx, ny);
+                        stack.push((nx, ny));
+                    }
+                }
+            }
+            count += usize::from(!open);
+        }
+    }
+    count
+}
+
+/// Enclosed blanks of the source itself, drawn with room between all coordinates.
+fn source_holes(sk: &Skeleton) -> usize {
+    let at = |p: Vertex| (2 * p.0 as isize, 2 * p.1 as isize);
+    let mut b = Bitmap::new(2 * sk.u.len() - 1, 2 * sk.v.len() - 1);
+    for s in &sk.segs {
+        for (x, y) in line_pixels(at(s.a), at(s.b)) {
+            b.set(x as usize, y as usize);
+        }
+    }
+    holes(&b)
+}
+
+/// Pairs of diagonals that leave one vertex downwards to opposite sides, as their lower ends.
+fn forks(sk: &Skeleton) -> Vec<(Vertex, Vertex)> {
+    let diagonals: Vec<&Seg> = sk.segs.iter().filter(|s| s.a.0 != s.b.0 && s.a.1 != s.b.1).collect();
+    let mut out = Vec::new();
+    for a in &diagonals {
+        for b in &diagonals {
+            for (top, left) in [(a.a, a.b), (a.b, a.a)] {
+                for (other, right) in [(b.a, b.b), (b.b, b.a)] {
+                    if top == other && left.0 < top.0 && right.0 > top.0 && left.1 > top.1 && right.1 > top.1 {
+                        out.push((left, right));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// All distinct bitmaps for `shape` in a `width`x`height` box, best first, at most `keep`.
 /// An empty result means a stroke does not fit the box at all.
 pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Neighbor, weights: &Weights, keep: usize) -> Vec<Candidate> {
+    let mut found = render_with(shape, width, height, pen, neighbor, weights, keep);
+    let upright = shape.strokes.iter().any(|s| match s {
+        Stroke::Segment(a, b) => a.0 == b.0,
+        Stroke::Ellipse(..) => true,
+    });
+    if pen.tx > 1 && upright {
+        for mut c in render_with(shape, width, height, Pen { tx: 1, ..pen }, neighbor, weights, keep) {
+            c.terms[THIN] += weights.thin_vertical;
+            c.cost += weights.thin_vertical;
+            c.how.push_str(" 세로획:얇게");
+            match found.iter().position(|f| f.bitmap == c.bitmap) {
+                Some(i) if found[i].cost <= c.cost => {}
+                existing => {
+                    if let Some(i) = existing {
+                        found.remove(i);
+                    }
+                    found.insert(found.partition_point(|f| f.cost <= c.cost), c);
+                }
+            }
+        }
+        found.truncate(keep);
+    }
+    found
+}
+
+fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Neighbor, weights: &Weights, keep: usize) -> Vec<Candidate> {
     let sk = skeleton(shape);
     if width < pen.tx || height < pen.ty {
         return Vec::new();
@@ -337,6 +434,8 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
     let (mx, my) = (width - pen.tx, height - pen.ty);
     let w = weights;
     let sources = source_components(&sk);
+    let enclosed = source_holes(&sk);
+    let forks = forks(&sk);
 
     let horizontal: Vec<&Seg> = sk.segs.iter().filter(|s| s.a.1 == s.b.1).collect();
     let vertical: Vec<&Seg> = sk.segs.iter().filter(|s| s.a.0 == s.b.0).collect();
@@ -381,22 +480,20 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
         .map(|&y| {
             let mut list = vec![Line::Paint];
             let segs: Vec<&&Seg> = horizontal.iter().filter(|s| s.a.1 == y).collect();
-            if segs.iter().any(|s| s.ellipse.is_some()) {
-                return list;
-            }
+            let ring = segs.iter().any(|s| s.ellipse.is_some());
             let sacrificial = lines.len() > 1
                 && match neighbor {
                     Neighbor::Below => y == *lines.last().unwrap() && y == sk.v.len() - 1,
                     Neighbor::Above => y == lines[0] && y == 0,
                     Neighbor::None => false,
                 };
-            if sacrificial {
+            if sacrificial && !ring {
                 list.push(Line::Drop);
-                if pen.ty > 1 {
-                    list.push(Line::Thin);
-                }
             }
-            if segs.len() == 1 && y != 0 && y != sk.v.len() - 1 {
+            if pen.ty > 1 {
+                list.push(if sacrificial { Line::Thin } else { Line::ThinInner });
+            }
+            if !ring && segs.len() == 1 && y != 0 && y != sk.v.len() - 1 {
                 let dir = |x: usize| {
                     let p = (x, y);
                     let up = vertical.iter().any(|v| (v.a == p || v.b == p) && yr(v).0 < y);
@@ -442,8 +539,9 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                         match kind(p.1) {
                             Line::Paint => (base, pen.ty),
                             Line::Drop => (base, pen.ty),
-                            Line::Thin if neighbor == Neighbor::Below => (base + pen.ty - 1, 1),
-                            Line::Thin => (base, 1),
+                            // the bottom line stays on the bottom edge
+                            Line::Thin | Line::ThinInner if lines.len() > 1 && lines.last() == Some(&p.1) => (base + pen.ty - 1, 1),
+                            Line::Thin | Line::ThinInner => (base, 1),
                             Line::Straddle => {
                                 let right = horizontal.iter().any(|s| s.a.1 == p.1 && xr(s).1 == p.0);
                                 (base + pen.ty - 1 + usize::from(!right), 1)
@@ -458,6 +556,7 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                             Line::Paint => {}
                             Line::Drop => terms[DROP] += w.drop,
                             Line::Thin => terms[THIN] += w.thin,
+                            Line::ThinInner => terms[THIN] += w.thin + w.thin_inner,
                             Line::Straddle => terms[STRADDLE] += w.straddle,
                         }
                     }
@@ -515,6 +614,8 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
 
                     let mut bitmap = Bitmap::new(width, height);
                     let mut bars = Bitmap::new(width, height);
+                    // bars of strokes that are not part of a ring: rounding a ring leaves them whole
+                    let mut straight = Bitmap::new(width, height);
                     let mut skip: Vec<usize> = Vec::new();
                     // (tail vertex, its row): the tail of a hook runs at 45 degrees
                     let mut tails: Vec<((usize, usize), usize)> = Vec::new();
@@ -571,6 +672,9 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                             } else {
                                 stamp(&mut bitmap, x0 as isize, ry as isize, x1 - x0, t);
                                 stamp(&mut bars, x0 as isize, ry as isize, x1 - x0, t);
+                                if s.ellipse.is_none() {
+                                    stamp(&mut straight, x0 as isize, ry as isize, x1 - x0, t);
+                                }
                             }
                         } else if s.a.0 == s.b.0 {
                             let (top, bottom) = if s.a.1 < s.b.1 { (s.a, s.b) } else { (s.b, s.a) };
@@ -588,7 +692,7 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                     let mut top_left = Vec::new();
                     let mut bottom_left = Vec::new();
                     for s in &sk.segs {
-                        if s.a.1 != s.b.1 || kind(s.a.1) != Line::Paint {
+                        if s.a.1 != s.b.1 || matches!(kind(s.a.1), Line::Drop | Line::Straddle) {
                             continue;
                         }
                         let l = if s.a.0 < s.b.0 { s.a } else { s.b };
@@ -612,15 +716,19 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                         }
                         let own: Vec<&Seg> = sk.segs.iter().filter(|s| s.ellipse == Some(i)).collect();
                         let (x0, x1) = (x[own[2].a.0], x[own[3].a.0] + pen.tx);
-                        let (y0, y1) = (y[own[0].a.1], y[own[1].a.1] + pen.ty);
-                        if x1 - x0 > 2 * pen.tx && y1 - y0 > 2 * pen.ty {
-                            for dy in 0..pen.ty {
-                                for dx in 0..pen.tx {
-                                    for (cx, cy) in [(x0 + dx, y0 + dy), (x1 - 1 - dx, y0 + dy), (x0 + dx, y1 - 1 - dy), (x1 - 1 - dx, y1 - 1 - dy)] {
+                        let ((y0, top), (low, bottom)) = (row(own[0].a), row(own[1].a));
+                        let y1 = low + bottom;
+                        if x1 - x0 > 2 * pen.tx && y1 > y0 + top + bottom {
+                            for (thick, up) in [(top, false), (bottom, true)] {
+                                for dy in 0..thick {
+                                    for dx in 0..pen.tx {
+                                        let cy = if up { y1 - 1 - dy } else { y0 + dy };
                                         // keep the pixels of the diagonal that closes the ring
-                                        if pen.tx == 1 || pen.ty == 1 || dx + dy == 0 {
-                                            bitmap.clear(cx, cy);
-                                            bars.clear(cx, cy);
+                                        if pen.tx == 1 || thick == 1 || dx + dy == 0 {
+                                            for cx in [x0 + dx, x1 - 1 - dx].into_iter().filter(|&cx| !straight.get(cx, cy)) {
+                                                bitmap.clear(cx, cy);
+                                                bars.clear(cx, cy);
+                                            }
                                         }
                                     }
                                 }
@@ -628,6 +736,8 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                         }
                     }
 
+                    // (ears of the source, ears painted over)
+                    let mut ears = (0, 0);
                     for v in &vertical {
                         if v.ellipse.is_some() {
                             continue;
@@ -639,6 +749,10 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                         // an end that sticks out past the bars is part of the letter (the ears of ㅂ)
                         let stub =
                             |end: (usize, usize), py: usize| !horizontal.iter().any(|h| touches(end, h)) && horizontal.iter().any(|h| touches((end.0, h.a.1), v)) && covered(py);
+                        if !horizontal.iter().any(|h| touches(top, h)) && horizontal.iter().any(|h| touches((top.0, h.a.1), v)) {
+                            ears.0 += 1;
+                            ears.1 += usize::from(covered(y0));
+                        }
                         if (y0..y1).all(covered) || y1 > y0 && (stub(top, y0) || stub(bottom, y1 - 1)) {
                             terms[HIDDEN] += w.hidden;
                         }
@@ -662,6 +776,18 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                     if components(&bitmap) > sources {
                         terms[BROKEN] += w.broken;
                     }
+
+                    let closed = forks
+                        .iter()
+                        .filter(|(l, r)| {
+                            let bottom = (at(*l).0 + at(*l).1).max(at(*r).0 + at(*r).1).min(height) - 1;
+                            !(x[l.0] + pen.tx..x[r.0]).any(|px| !bitmap.get(px, bottom))
+                        })
+                        .count();
+                    // without its ears a ㅂ is a ㅁ, however open the box stays
+                    let shut = enclosed > 0 && ears.0 > 0 && ears.0 == ears.1;
+                    let lost = enclosed.saturating_sub(holes(&bitmap)) + closed + usize::from(shut);
+                    terms[COUNTER] = w.counter * lost as f64;
 
                     let cost = terms.iter().sum::<f64>();
                     let worst = found.len() >= keep && cost >= found.last().map_or(f64::MAX, |f| f.0.cost);
@@ -702,7 +828,7 @@ fn describe(x: &[usize], y: &[usize], lines: &[usize], choice: &[Line], shortene
         let name = match c {
             Line::Paint => continue,
             Line::Drop => "버림",
-            Line::Thin => "얇게",
+            Line::Thin | Line::ThinInner => "얇게",
             Line::Straddle => "걸침",
         };
         out.push_str(&format!(" 가로줄{line}:{name}"));
