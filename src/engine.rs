@@ -84,6 +84,8 @@ pub struct Weights {
     pub thin_inner: f64,
     /// drawing the vertical strokes one pixel wide
     pub thin_vertical: f64,
+    /// two consonants of a pair drawing their facing strokes as one
+    pub share: f64,
     pub distinct: f64,
 }
 
@@ -105,12 +107,13 @@ impl Default for Weights {
             counter: 12.0,
             thin_inner: 0.8,
             thin_vertical: 3.5,
+            share: 2.5,
             distinct: 16.0,
         }
     }
 }
 
-pub const TERMS: [&str; 12] = [
+pub const TERMS: [&str; 13] = [
     "proportion",
     "squeeze",
     "straddle",
@@ -123,6 +126,7 @@ pub const TERMS: [&str; 12] = [
     "broken",
     "counter",
     "distinct",
+    "share",
 ];
 const PROPORTION: usize = 0;
 const SQUEEZE: usize = 1;
@@ -134,8 +138,9 @@ const SHORTEN: usize = 6;
 const HIDDEN: usize = 7;
 const BLOT: usize = 8;
 const BROKEN: usize = 9;
-const COUNTER: usize = 10;
+pub const COUNTER: usize = 10;
 pub const DISTINCT: usize = 11;
+pub const SHARE: usize = 12;
 
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -341,7 +346,7 @@ fn source_components(sk: &Skeleton) -> usize {
 }
 
 /// Number of blank regions that do not reach the edge of the bitmap.
-fn holes(b: &Bitmap) -> usize {
+pub fn holes(b: &Bitmap) -> usize {
     let mut seen = Bitmap::new(b.width, b.height());
     let mut count = 0;
     for y in 0..b.height() {

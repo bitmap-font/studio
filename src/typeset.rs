@@ -8,10 +8,10 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, DISTINCT, TERMS};
+use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, COUNTER, DISTINCT, SHARE, TERMS};
 use crate::overrides::Target;
 use crate::project::{Jamo, Project, Variant, CODAS, ONSETS, VOWELS};
-use crate::source::{Diag, Side};
+use crate::source::{Diag, Edge, Side};
 
 const KEEP: usize = 6;
 /// frame penalty per row of height difference between onset and coda
@@ -185,32 +185,55 @@ impl<'a> Pieces<'a> {
         }
     }
 
-    /// Two consonants side by side, trying every split of the width.
+    /// Two consonants side by side, trying every split of the width. When both face each other with
+    /// an upright, or both with a slant, they may also be drawn overlapping by up to one stroke
+    /// width (a pixel less when the halves thinned their uprights).
     fn cluster(&self, parts: (char, char), form: Form, w: usize, h: usize) -> Vec<Candidate> {
         let pen = self.variant.pen;
         let weights = self.cache.weights;
         let mut out: Vec<Candidate> = Vec::new();
+        let facing = (source(self.project, parts.0, form).shape.edge(true), source(self.project, parts.1, form).shape.edge(false));
+        let shareable = matches!(facing, (Edge::Upright, Edge::Upright) | (Edge::Slant, Edge::Slant));
+        let lowest = if shareable { -(pen.tx as isize) } else { 0 };
         for left in pen.tx..w {
-            for gap in 0..=pen.gap {
-                let Some(right) = w.checked_sub(left + gap).filter(|r| *r >= pen.tx) else { continue };
+            for spacing in lowest..=pen.gap as isize {
+                let Some(right) = w.checked_add_signed(-spacing).and_then(|r| r.checked_sub(left)).filter(|r| *r >= pen.tx) else {
+                    continue;
+                };
+                // where the right half starts
+                let Some(start) = left.checked_add_signed(spacing) else { continue };
                 let (a, b) = (self.single(parts.0, form, left, h), self.single(parts.1, form, right, h));
                 let (Some(a), Some(b)) = (a.first(), b.first()) else { continue };
                 let mut terms = [0.0; TERMS.len()];
                 for (i, t) in terms.iter_mut().enumerate() {
                     *t = a.terms[i] + b.terms[i];
                 }
-                terms[1] += weights.squeeze * (pen.gap - gap) as f64;
+                match usize::try_from(spacing) {
+                    Ok(gap) => {
+                        terms[1] += weights.squeeze * (pen.gap - gap) as f64;
+                        // two uprights side by side read as one thick stroke
+                        if gap == 0 && facing == (Edge::Upright, Edge::Upright) {
+                            terms[5] += weights.merge;
+                        }
+                    }
+                    Err(_) => terms[SHARE] += weights.share,
+                }
                 // uneven halves read badly
                 terms[0] += 0.2 * left.abs_diff(right) as f64;
                 let mut bitmap = Bitmap::new(w, h);
                 bitmap.blit(&a.bitmap, 0, 0);
-                bitmap.blit(&b.bitmap, left + gap, 0);
-                let shift = |list: &[(usize, usize)]| list.iter().map(|p| (p.0 + left + gap, p.1)).collect::<Vec<_>>();
+                bitmap.blit(&b.bitmap, start, 0);
+                if spacing < 0 {
+                    // overlapping must not fill what either half keeps open
+                    let filled = (engine::holes(&a.bitmap) + engine::holes(&b.bitmap)).saturating_sub(engine::holes(&bitmap));
+                    terms[COUNTER] += weights.counter * filled as f64;
+                }
+                let shift = |list: &[(usize, usize)]| list.iter().map(|p| (p.0 + start, p.1)).collect::<Vec<_>>();
                 out.push(Candidate {
                     bitmap,
                     terms,
                     cost: terms.iter().sum(),
-                    how: format!("{}({left}) {}+{gap} {}({right}) {}", parts.0, a.how, parts.1, b.how),
+                    how: format!("{}({left}) {} {spacing:+} {}({right}) {}", parts.0, a.how, parts.1, b.how),
                     top_left: [a.top_left.clone(), shift(&b.top_left)].concat(),
                     bottom_left: [a.bottom_left.clone(), shift(&b.bottom_left)].concat(),
                 });

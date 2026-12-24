@@ -64,7 +64,37 @@ pub struct Shape {
     pub strokes: Vec<Stroke>,
 }
 
+/// What a shape ends in on its left or right edge, so that two can share it there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Upright,
+    Slant,
+    Other,
+}
+
 impl Shape {
+    /// The kind of stroke at the outermost x coordinate; `right` picks the right edge.
+    pub fn edge(&self, right: bool) -> Edge {
+        let ends = self.strokes.iter().flat_map(|s| match *s {
+            Stroke::Segment(a, b) | Stroke::Ellipse(a, b) => [a.0, b.0],
+        });
+        let edge = if right { ends.fold(f64::MIN, f64::max) } else { ends.fold(f64::MAX, f64::min) };
+        let at_edge = |upright: bool| {
+            self.strokes.iter().any(|s| match *s {
+                Stroke::Segment(a, b) if upright => a.0 == edge && b.0 == edge,
+                Stroke::Segment(a, b) => a.0 != b.0 && a.1 != b.1 && (a.0 == edge || b.0 == edge),
+                Stroke::Ellipse(..) => false,
+            })
+        };
+        if at_edge(true) {
+            Edge::Upright
+        } else if at_edge(false) {
+            Edge::Slant
+        } else {
+            Edge::Other
+        }
+    }
+
     /// Read off `rest`: a margin on all four sides surrounds the next part. Otherwise the part sits on
     /// the widest margin that has none opposite; matching margins on opposite sides are only insets.
     pub fn side(&self) -> Option<Side> {
