@@ -745,10 +745,22 @@ pub fn typeset(project: &Project, cache: &Cache) -> Result<Vec<Font>, Diag> {
 /// Syllables that some frame, of any size and any allowed gap, draws with every stroke at full
 /// thickness and every part readable. A thinned syllable outside this set cannot be helped.
 pub fn full_strokes_fit(project: &Project, variant: &Variant, cache: &Cache) -> (HashSet<char>, usize) {
+    let thin = TERMS.iter().position(|t| *t == "thin").expect("a known term");
+    some_frame(project, variant, cache, |c| c.terms[thin] == 0.0 && c.terms[LAST_RESORT] == 0.0)
+}
+
+/// Syllables that some frame draws with every part readable, thinned or not. An unreadable
+/// syllable outside this set cannot be helped by choosing another frame.
+pub fn readable_fit(project: &Project, variant: &Variant, cache: &Cache) -> HashSet<char> {
+    some_frame(project, variant, cache, |c| c.terms[LAST_RESORT] < engine::UNREADABLE).0
+}
+
+/// Tries every frame: the syllables for which one has all parts `good`, and, summed over (vowel,
+/// coda), the most onsets a single frame serves that way.
+fn some_frame(project: &Project, variant: &Variant, cache: &Cache, good: impl Fn(&Candidate) -> bool) -> (HashSet<char>, usize) {
     let mut pieces = Pieces::new(project, variant, cache);
     let pen = variant.pen;
-    let thin = TERMS.iter().position(|t| *t == "thin").expect("a known term");
-    let full = |p: &Piece| p.candidates.first().is_some_and(|c| c.terms[thin] == 0.0 && c.terms[LAST_RESORT] == 0.0);
+    let full = |p: &Piece| p.candidates.first().is_some_and(&good);
     let mut onsets: HashMap<(Form, usize, usize), Vec<char>> = HashMap::new();
     let mut fit = HashSet::new();
     let mut shared = 0;

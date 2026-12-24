@@ -67,8 +67,13 @@ fn run(args: &Args) -> Result<bool, String> {
         println!("ok: {} variants x 11172 syllables, {} warning(s)", fonts.len(), checked.diags.len());
         for font in &fonts {
             let a = audit(font);
+            // the engine judges readability only where there is a stroke to thin
+            let unreadable = match bitkodi::engine::thick(font.variant.pen) {
+                true => format!("{} unreadable", a.unreadable.len()),
+                false => "unreadable not judged".to_string(),
+            };
             println!(
-                "{}: {} syllables with a thinned stroke, {} with a stroke not shown, {} identical to another",
+                "{}: {} syllables with a thinned stroke, {} with a stroke not shown, {} identical to another, {unreadable}",
                 font.variant.id,
                 a.thinned.len(),
                 a.dropped.len(),

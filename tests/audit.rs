@@ -119,3 +119,15 @@ fn one_tick_and_two_stay_apart_in_the_thick_variants() {
         assert!(near.is_empty(), "{id} {one}/{two}: {} pairs, e.g. {:?}", near.len(), &near[..near.len().min(10)]);
     }
 }
+
+/// Rings and boxes filled in or opened, as counted from the pixels. The bold variant's are all ㅂ
+/// or ㅃ in three rows, which no frame avoids; none of the numbers may grow.
+#[test]
+fn no_more_syllables_lose_an_inside() {
+    let checked = check_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/bitkodi"), &Default::default());
+    let (_, fonts) = checked.result.unwrap_or_else(|| panic!("{:?}", checked.diags));
+    for (id, most) in [("8", 3231), ("8x2", 72), ("16", 0)] {
+        let closed = audit(fonts.iter().find(|f| f.variant.id == id).expect("the variant")).closed;
+        assert!(closed.len() <= most, "variant {id}: {} syllables, e.g. {:?}", closed.len(), &closed[..closed.len().min(10)]);
+    }
+}

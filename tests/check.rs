@@ -178,3 +178,19 @@ fn a_recipe_entry_that_names_a_jamo_twice_is_an_error() {
         fails(with("bitkodi.toml", &manifest.replace("[cluster]\n", &format!("[cluster]\n{extra}\n"))), "bitkodi.toml:");
     }
 }
+
+#[test]
+fn check_tells_how_many_syllables_of_each_variant_cannot_be_read() {
+    let (code, text) = check(&source_project());
+    assert_eq!(code, 0, "{text}");
+    let line = |id: &str| {
+        text.lines()
+            .find(|l| l.starts_with(&format!("{id}: ")))
+            .unwrap_or_else(|| panic!("no line for {id}:\n{text}"))
+    };
+    for id in ["8x2", "16"] {
+        assert!(line(id).ends_with(" unreadable"), "{text}");
+    }
+    // a pen of one pixel is not judged, which is not the same as none
+    assert!(line("8").ends_with("unreadable not judged"), "{text}");
+}

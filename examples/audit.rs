@@ -5,7 +5,7 @@ use std::path::Path;
 
 use bitkodi::audit::audit;
 use bitkodi::check::check_dir;
-use bitkodi::typeset::{full_strokes_fit, Cache};
+use bitkodi::typeset::{full_strokes_fit, readable_fit, Cache};
 
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -26,6 +26,7 @@ fn main() {
             ("dropped", &a.dropped),
             ("straddled", &a.straddled),
             ("identical", &a.identical),
+            ("closed", &a.closed),
         ] {
             print!(" {kind} {}", list.len());
             std::fs::write(out.join(format!("audit-{id}-{kind}.txt")), list.iter().collect::<String>()).unwrap();
@@ -43,6 +44,10 @@ fn main() {
             );
             std::fs::write(out.join(format!("audit-{id}-thinned-needed.txt")), needed.iter().collect::<String>()).unwrap();
             std::fs::write(out.join(format!("audit-{id}-thinned-by-score.txt")), by_score.iter().collect::<String>()).unwrap();
+            let readable = readable_fit(&project, &font.variant, &cache);
+            let fixable: String = a.unreadable.iter().filter(|c| readable.contains(c)).collect();
+            println!("    unreadable: {} of {} are readable in some frame", fixable.chars().count(), a.unreadable.len());
+            std::fs::write(out.join(format!("audit-{id}-unreadable-fixable.txt")), fixable).unwrap();
         }
     }
 }
