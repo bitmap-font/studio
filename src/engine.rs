@@ -494,7 +494,13 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
         })
         .collect();
     xs.sort_by(|a, b| (a.0 + a.1 + a.2).total_cmp(&(b.0 + b.1 + b.2)).then_with(|| a.3.cmp(&b.3)));
-    xs.truncate(2);
+    // The two best. A lone stem among bars may lean to either side equally well, so keep all that
+    // tie with the second; for other shapes more placements only crowd out different pictures.
+    let lone_stem = vertical.len() == 1 && horizontal.len() + 1 == sk.segs.len();
+    match xs.get(1).map(|x| x.0 + x.1 + x.2) {
+        Some(second) if lone_stem => xs.retain(|x| x.0 + x.1 + x.2 <= second + 1e-9),
+        _ => xs.truncate(2),
+    }
 
     // options per horizontal line
     let options: Vec<Vec<Line>> = lines

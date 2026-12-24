@@ -41,3 +41,16 @@ fn a_round_ring_and_a_square_box_of_one_size_differ_by_more_than_a_dot() {
     let apart = ring.chars().zip(square.chars()).filter(|(a, b)| a != b).count();
     assert!(apart > BOLD.tx * BOLD.ty, "{ring}{square}");
 }
+
+#[test]
+fn a_stem_can_lean_to_either_side_among_the_candidates() {
+    // ㅗ in five columns: left and right of the middle are equally far from it
+    let shape = parse("t", "width = 16\nheight = 16\nrest = [2, 0, 12, 9]\n---\npath d=\"M8 0 V16\"\npath d=\"M0 16 H16\"\n")
+        .unwrap()
+        .0;
+    let pen = Pen { tx: 1, ty: 1, gap: 1, min_gap: 0 };
+    let pictures: Vec<String> = render(&shape, 5, 3, pen, Neighbor::None, &Weights::default(), 6).iter().map(|c| c.bitmap.text()).collect();
+    for leaning in [".#...\n.#...\n#####\n", "...#.\n...#.\n#####\n"] {
+        assert!(pictures.iter().any(|p| p == leaning), "{leaning} not in {pictures:?}");
+    }
+}
