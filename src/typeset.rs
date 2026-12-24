@@ -171,10 +171,16 @@ impl<'a> Pieces<'a> {
         let mut taken: HashSet<Bitmap> = HashSet::new();
         for (peer, mut list) in lists {
             for c in &mut list {
-                if taken.contains(&c.bitmap) {
-                    c.terms[DISTINCT] = weight;
-                    c.cost += weight;
-                }
+                // fewer pixels than one dot of the pen is not a difference the eye finds
+                let dot = (self.variant.pen.tx * self.variant.pen.ty) as u32;
+                let apart = |other: &Bitmap| c.bitmap.rows.iter().zip(&other.rows).map(|(a, b)| (a ^ b).count_ones()).sum::<u32>();
+                let penalty = match taken.iter().map(apart).min() {
+                    Some(0) => weight,
+                    Some(n) if n < dot => weight / 2.0,
+                    _ => 0.0,
+                };
+                c.terms[DISTINCT] = penalty;
+                c.cost += penalty;
             }
             list.sort_by(|a, b| a.cost.total_cmp(&b.cost));
             if let Some(best) = list.first() {

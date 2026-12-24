@@ -84,8 +84,12 @@ pub struct Weights {
     pub thin_inner: f64,
     /// drawing the vertical strokes one pixel wide
     pub thin_vertical: f64,
+    /// drawing every horizontal extent, slants included, one pixel high
+    pub thin_flat: f64,
     /// two consonants of a pair drawing their facing strokes as one
     pub share: f64,
+    /// per separate part of the source that the bitmap joins to another, on top of the crowding
+    pub fused: f64,
     pub distinct: f64,
 }
 
@@ -107,13 +111,15 @@ impl Default for Weights {
             counter: 12.0,
             thin_inner: 0.8,
             thin_vertical: 3.5,
+            thin_flat: 9.0,
             share: 2.5,
+            fused: 6.0,
             distinct: 16.0,
         }
     }
 }
 
-pub const TERMS: [&str; 13] = [
+pub const TERMS: [&str; 14] = [
     "proportion",
     "squeeze",
     "straddle",
@@ -127,6 +133,7 @@ pub const TERMS: [&str; 13] = [
     "counter",
     "distinct",
     "share",
+    "fused",
 ];
 const PROPORTION: usize = 0;
 const SQUEEZE: usize = 1;
@@ -141,6 +148,7 @@ const BROKEN: usize = 9;
 pub const COUNTER: usize = 10;
 pub const DISTINCT: usize = 11;
 pub const SHARE: usize = 12;
+const FUSED: usize = 13;
 
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -411,11 +419,20 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
         Stroke::Segment(a, b) => a.0 == b.0,
         Stroke::Ellipse(..) => true,
     });
+    // the whole part with a thinner pen: (pen, penalty, note)
+    let mut lighter = Vec::new();
     if pen.tx > 1 && upright {
-        for mut c in render_with(shape, width, height, Pen { tx: 1, ..pen }, neighbor, weights, keep) {
-            c.terms[THIN] += weights.thin_vertical;
-            c.cost += weights.thin_vertical;
-            c.how.push_str(" 세로획:얇게");
+        lighter.push((Pen { tx: 1, ..pen }, weights.thin_vertical, " 세로획:얇게"));
+    }
+    if pen.ty > 1 {
+        // slanted strokes can only be flattened this way
+        lighter.push((Pen { ty: 1, ..pen }, weights.thin_flat, " 가로 두께 전부 1px"));
+    }
+    for (thin, penalty, note) in lighter {
+        for mut c in render_with(shape, width, height, thin, neighbor, weights, keep) {
+            c.terms[THIN] += penalty;
+            c.cost += penalty;
+            c.how.push_str(note);
             match found.iter().position(|f| f.bitmap == c.bitmap) {
                 Some(i) if found[i].cost <= c.cost => {}
                 existing => {
@@ -426,8 +443,8 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                 }
             }
         }
-        found.truncate(keep);
     }
+    found.truncate(keep);
     found
 }
 
@@ -730,8 +747,9 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                                 for dy in 0..thick {
                                     for dx in 0..pen.tx {
                                         let cy = if up { y1 - 1 - dy } else { y0 + dy };
-                                        // keep the pixels of the diagonal that closes the ring
-                                        if pen.tx == 1 || thick == 1 || dx + dy == 0 {
+                                        // a two by two corner loses three pixels; the fourth still joins the
+                                        // sides, and a single one missing would read as a box (ㅁ)
+                                        if pen.tx == 1 || thick == 1 || dx + dy < 2 {
                                             for cx in [x0 + dx, x1 - 1 - dx].into_iter().filter(|&cx| !straight.get(cx, cy)) {
                                                 bitmap.clear(cx, cy);
                                                 bars.clear(cx, cy);
@@ -780,9 +798,12 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: N
                     if both && ink != 0 && filled.iter().all(|r| *r == ink) && (ink >> ink.trailing_zeros()).wrapping_add(1).is_power_of_two() {
                         terms[BLOT] += w.blot;
                     }
-                    if components(&bitmap) > sources {
+                    let parts = components(&bitmap);
+                    if parts > sources {
                         terms[BROKEN] += w.broken;
                     }
+                    // the dash of ㅊ lying on its bar reads as ㅈ
+                    terms[FUSED] = w.fused * sources.saturating_sub(parts) as f64;
 
                     let closed = forks
                         .iter()

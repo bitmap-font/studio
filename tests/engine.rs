@@ -25,3 +25,19 @@ fn rounding_a_ring_leaves_the_bar_lying_on_it_whole() {
     let picture = best("path d=\"M6 0 H10\"\npath d=\"M0 4 H16\"\nellipse cx=\"8\" cy=\"12\" rx=\"6\" ry=\"4\"", 10, 4);
     assert!(picture.lines().any(|row| row == "##########"), "{picture}");
 }
+
+#[test]
+fn the_dash_of_a_low_part_does_not_lie_on_its_bar() {
+    // ㅊ in four rows: a dash touching the bar is ㅈ
+    let picture = best("path d=\"M6 0 H10\"\npath d=\"M0 4 H16\"\npath d=\"M8 4 V8 L0 16\"\npath d=\"M8 8 L16 16\"", 10, 4);
+    let rows: Vec<&str> = picture.lines().collect();
+    assert!(rows[0].contains('#') && rows[1] == "..........", "{picture}");
+}
+
+#[test]
+fn a_round_ring_and_a_square_box_of_one_size_differ_by_more_than_a_dot() {
+    let ring = best("ellipse cx=\"8\" cy=\"8\" rx=\"8\" ry=\"8\"", 9, 14);
+    let square = best("path d=\"M0 0 H16 V16 H0 Z\"", 9, 14);
+    let apart = ring.chars().zip(square.chars()).filter(|(a, b)| a != b).count();
+    assert!(apart > BOLD.tx * BOLD.ty, "{ring}{square}");
+}
