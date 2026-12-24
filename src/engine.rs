@@ -96,7 +96,7 @@ impl Default for Weights {
             squeeze: 1.0,
             straddle: 1.6,
             thin: 2.2,
-            drop: 3.0,
+            drop: 3.5,
             merge: 3.5,
             shorten: 0.3,
             relief: 0.6,
