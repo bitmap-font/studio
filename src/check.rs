@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+use crate::audit::audit;
 use crate::project::{self, Project};
 use crate::source::Diag;
 use crate::typeset::{typeset, Cache, Font};
@@ -34,6 +35,19 @@ pub fn check_files(files: &project::Files, prefix: &str, cache: &Cache) -> Check
                 let file = format!("{prefix}bitkodi.toml");
                 diags.push(Diag::error(&file, 1, format!("`{}` is empty in variant `{}`", glyph.char, font.variant.id)));
             }
+        }
+    }
+    for font in &fonts {
+        let close = audit(font).too_close;
+        if !close.is_empty() {
+            let v = &font.variant;
+            let file = format!("{prefix}bitkodi.toml");
+            let line = files
+                .get("bitkodi.toml")
+                .map_or(1, |t| t.lines().position(|l| l.contains(&format!("\"{}\"", v.id))).map_or(1, |i| i + 1));
+            let some: String = close.iter().take(10).collect();
+            let message = format!("variant `{}`: {} syllables have parts closer than min_gap {} ({some})", v.id, close.len(), v.pen.min_gap);
+            diags.push(Diag::error(&file, line, message));
         }
     }
     for o in &project.overrides {

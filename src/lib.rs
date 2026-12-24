@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod check;
 pub mod engine;
 pub mod overrides;

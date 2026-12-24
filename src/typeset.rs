@@ -489,7 +489,7 @@ fn choose_frame(pieces: &mut Pieces, stages: [Option<char>; 3]) -> Option<FrameC
             let want = (wanted(project, jamo) * of as f64).round() as usize;
             let spread = if i == 0 { 2 * big } else { big + 1 };
             let sizes = want.saturating_sub(spread).max(min)..=(want + spread).min(of);
-            sizes.flat_map(|size| (0..=pen.gap).rev().map(move |gap| (size, gap))).collect()
+            sizes.flat_map(|size| (pen.min_gap..=pen.gap).rev().map(move |gap| (size, gap))).collect()
         })
         .collect();
     let form = onset_form(project, stages);

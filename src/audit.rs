@@ -1,0 +1,70 @@
+//! Counts the syllables of a typeset variant that leave what the variant promises.
+
+use crate::engine::{Bitmap, TERMS};
+use crate::typeset::{Font, Glyph};
+
+#[derive(Debug, Default)]
+pub struct Audit {
+    /// two parts closer than the variant's `min_gap`
+    pub too_close: Vec<char>,
+    /// two parts with no blank between them; allowed only where `min_gap` is 0
+    pub touching: Vec<char>,
+    /// some stroke drawn thinner than the pen
+    pub thinned: Vec<char>,
+    /// some stroke left out
+    pub dropped: Vec<char>,
+    /// some bar drawn as two halves on neighbouring rows
+    pub straddled: Vec<char>,
+    /// same pixels as another syllable
+    pub identical: Vec<char>,
+}
+
+/// Whether two parts of the glyph have fewer than `gap` blank pixels between them.
+fn closer(glyph: &Glyph, gap: usize) -> bool {
+    let drawn: Vec<Bitmap> = glyph
+        .parts
+        .iter()
+        .map(|(r, piece)| {
+            let mut all = Bitmap::new(glyph.bitmap.width, glyph.bitmap.height());
+            all.blit(piece.bitmap().expect("a composed part has a bitmap"), r.x, r.y);
+            all
+        })
+        .collect();
+    drawn.iter().enumerate().any(|(i, a)| {
+        // every pixel within `gap` of `a`, diagonals included
+        let mut near = a.clone();
+        for _ in 0..gap {
+            let wide: Vec<u32> = near.rows.iter().map(|r| r | r << 1 | r >> 1).collect();
+            near.rows = (0..wide.len())
+                .map(|y| wide[y.saturating_sub(1)..(y + 2).min(wide.len())].iter().fold(0, |a, r| a | r))
+                .collect();
+        }
+        drawn[i + 1..].iter().any(|b| near.rows.iter().zip(&b.rows).any(|(x, y)| x & y != 0))
+    })
+}
+
+pub fn audit(font: &Font) -> Audit {
+    let term = |name: &str| TERMS.iter().position(|t| *t == name).expect("a known term");
+    let (thin, drop, straddle) = (term("thin"), term("drop"), term("straddle"));
+    let mut out = Audit::default();
+    for g in &font.glyphs {
+        // a hand drawn syllable has no parts to judge
+        if g.replaced.is_some() {
+            continue;
+        }
+        let has = |at: usize| g.parts.iter().any(|(_, p)| p.replaced.is_none() && p.candidates[0].terms[at] > 0.0);
+        for (list, yes) in [
+            (&mut out.too_close, closer(g, font.variant.pen.min_gap)),
+            (&mut out.touching, closer(g, 1)),
+            (&mut out.thinned, has(thin)),
+            (&mut out.dropped, has(drop)),
+            (&mut out.straddled, has(straddle)),
+        ] {
+            if yes {
+                list.push(g.char);
+            }
+        }
+    }
+    out.identical = crate::check::duplicates(font).concat();
+    out
+}

@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use bitkodi::audit::audit;
 use bitkodi::check::{check_dir, duplicates, lowest};
 
 const USAGE: &str = "usage:
@@ -64,6 +65,16 @@ fn run(args: &Args) -> Result<bool, String> {
     };
     if args.command == "check" {
         println!("ok: {} variants x 11172 syllables, {} warning(s)", fonts.len(), checked.diags.len());
+        for font in &fonts {
+            let a = audit(font);
+            println!(
+                "{}: {} syllables with a thinned stroke, {} with a dropped stroke, {} identical to another",
+                font.variant.id,
+                a.thinned.len(),
+                a.dropped.len(),
+                a.identical.len()
+            );
+        }
         return Ok(true);
     }
     std::fs::create_dir_all(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
