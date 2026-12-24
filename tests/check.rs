@@ -105,3 +105,33 @@ fn the_narrower_override_wins() {
         assert_eq!(font.glyphs[0].bitmap.rows[0], expected, "variant {}", font.variant.id);
     }
 }
+
+#[test]
+fn piece_overrides_replace_consonants_and_vowels() {
+    let temp = Temp::new("piece");
+    copy_project(&temp.0);
+    let (_, before) = check_dir(&temp.0, &Default::default()).result.unwrap();
+    // the boxes 가 is made of in variant 8 decide the labels
+    let ga = &before.iter().find(|f| f.variant.id == "8").unwrap().glyphs[0];
+    let mut yaff = String::new();
+    for (_, piece) in &ga.parts {
+        let role = if piece.jamo == 'ㅏ' { "vowel" } else { "onset" };
+        yaff += &format!("{}.{role}.{}x{}@8:\n", piece.jamo, piece.width, piece.height);
+        let row = format!("    {}\n", "@".repeat(piece.width));
+        yaff += &row.repeat(piece.height);
+        yaff += "\n";
+    }
+    std::fs::write(temp.0.join("overrides/a.yaff"), yaff).unwrap();
+    let checked = check_dir(&temp.0, &Default::default());
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+    let (_, after) = checked.result.unwrap();
+    let ink: u32 = after.iter().find(|f| f.variant.id == "8").unwrap().glyphs[0]
+        .bitmap
+        .rows
+        .iter()
+        .map(|r| r.count_ones())
+        .sum();
+    // both boxes are now solid
+    let area: usize = ga.parts.iter().map(|(r, _)| r.w * r.h).sum();
+    assert_eq!(ink as usize, area);
+}

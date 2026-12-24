@@ -41,8 +41,13 @@ fn entries(file: &str) -> Vec<Entry> {
         .collect()
 }
 
-/// (matches in any context, matches in every context, what was drawn)
-fn grade(project: &Project, weights: Weights, entries: &[Entry]) -> Vec<(bool, bool, Vec<(Form, String)>)> {
+struct Grade {
+    any: bool,
+    every: bool,
+    drawn: Vec<(Form, String)>,
+}
+
+fn grade(project: &Project, weights: Weights, entries: &[Entry]) -> Vec<Grade> {
     let cache = Cache::with_weights(weights);
     let variant = project.variants.iter().find(|v| v.id == "8").expect("variant 8");
     let mut pieces = Pieces::new(project, variant, &cache);
@@ -58,7 +63,11 @@ fn grade(project: &Project, weights: Weights, entries: &[Entry]) -> Vec<(bool, b
                     (f, text)
                 })
                 .collect();
-            (drawn.iter().any(|d| d.1 == e.rows), drawn.iter().all(|d| d.1 == e.rows), drawn)
+            Grade {
+                any: drawn.iter().any(|d| d.1 == e.rows),
+                every: drawn.iter().all(|d| d.1 == e.rows),
+                drawn,
+            }
         })
         .collect()
 }
@@ -95,7 +104,7 @@ fn grid() -> Vec<Weights> {
 fn other_pieces(project: &Project) {
     let entries = entries(include_str!("../testdata/ref/dalmoori-other.txt"));
     let graded = grade(project, Weights::default(), &entries);
-    println!("\n== other dalmoori pieces: {}/{} identical", graded.iter().filter(|g| g.0).count(), entries.len());
+    println!("\n== other dalmoori pieces: {}/{} identical", graded.iter().filter(|g| g.any).count(), entries.len());
     let groups = [
         ("graded consonants, other widths", "ㄱㄴㄷㄹㅁㅂㅋㅌ"),
         ("ㅍ", "ㅍ"),
@@ -109,20 +118,20 @@ fn other_pieces(project: &Project) {
         let (mut same, mut all) = (0, 0);
         for &i in &of {
             let want = entries[i].rows.replace('/', "");
-            let got = graded[i].2[0].1.replace('/', "");
+            let got = graded[i].drawn[0].1.replace('/', "");
             same += want.chars().zip(got.chars()).filter(|(a, b)| a == b).count();
             all += want.len();
         }
         println!(
             "{name}: {}/{} identical, {:.0}% of pixels equal",
-            of.iter().filter(|&&i| graded[i].0).count(),
+            of.iter().filter(|&&i| graded[i].any).count(),
             of.len(),
             100.0 * same as f64 / all as f64
         );
     }
     let mut report = String::new();
-    for (e, g) in entries.iter().zip(&graded).filter(|(_, g)| !g.0) {
-        let (form, got) = &g.2[0];
+    for (e, g) in entries.iter().zip(&graded).filter(|(_, g)| !g.any) {
+        let (form, got) = &g.drawn[0];
         report += &format!("{} {}x{} {}: dalmoori | engine\n", e.jamo, e.width, e.height, form.name());
         for (a, b) in e.rows.split('/').zip(got.split('/')) {
             report += &format!("    {a} | {b}\n");
@@ -142,10 +151,10 @@ fn main() {
     let entries = entries(include_str!("../testdata/ref/dalmoori-graded.txt"));
 
     let graded = grade(&project, Weights::default(), &entries);
-    let any = graded.iter().filter(|g| g.0).count();
-    let all = graded.iter().filter(|g| g.1).count();
+    let any = graded.iter().filter(|g| g.any).count();
+    let all = graded.iter().filter(|g| g.every).count();
     let short: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].height <= 5).collect();
-    let distinct: BTreeSet<&str> = entries.iter().zip(&graded).filter(|(_, g)| g.0).map(|(e, _)| e.rows.as_str()).collect();
+    let distinct: BTreeSet<&str> = entries.iter().zip(&graded).filter(|(_, g)| g.any).map(|(e, _)| e.rows.as_str()).collect();
     println!("== dalmoori consonants (variant 8, overrides off)");
     println!("entries matched (any context): {any}/{}", entries.len());
     println!(
@@ -154,10 +163,10 @@ fn main() {
         entries.iter().map(|e| &e.rows).collect::<BTreeSet<_>>().len()
     );
     println!("matched in every context:      {all}/{}", entries.len());
-    println!("heights 2..5 only:             {}/{}", short.iter().filter(|&&i| graded[i].0).count(), short.len());
-    for (e, g) in entries.iter().zip(&graded).filter(|(_, g)| !g.1) {
-        println!("\n{} height {} {}", e.jamo, e.height, if g.0 { "(matched in some context only)" } else { "MISMATCH" });
-        for (form, drawn) in g.2.iter().filter(|d| d.1 != e.rows) {
+    println!("heights 2..5 only:             {}/{}", short.iter().filter(|&&i| graded[i].any).count(), short.len());
+    for (e, g) in entries.iter().zip(&graded).filter(|(_, g)| !g.every) {
+        println!("\n{} height {} {}", e.jamo, e.height, if g.any { "(matched in some context only)" } else { "MISMATCH" });
+        for (form, drawn) in g.drawn.iter().filter(|d| d.1 != e.rows) {
             println!("  context {}: want | got", form.name());
             for (a, b) in e.rows.split('/').zip(drawn.split('/')) {
                 println!("    {a} | {b}");
@@ -178,7 +187,7 @@ fn main() {
                 s.spawn(move || {
                     chunk
                         .into_iter()
-                        .map(|w| grade(project, w, entries).into_iter().map(|g| g.0).collect())
+                        .map(|w| grade(project, w, entries).into_iter().map(|g| g.any).collect())
                         .collect::<Vec<Vec<bool>>>()
                 })
             })

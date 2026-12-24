@@ -238,7 +238,11 @@ impl<'a> Pieces<'a> {
     }
 
     fn piece(&self, jamo: char, form: Form, w: usize, h: usize, candidates: Vec<Candidate>) -> Arc<Piece> {
-        let role = if form == Form::Coda { "coda" } else { "onset" };
+        let role = match form {
+            Form::Coda => "coda",
+            Form::Vowel => "vowel",
+            Form::Side | Form::Below => "onset",
+        };
         let replaced = self
             .project
             .overrides
@@ -251,7 +255,7 @@ impl<'a> Pieces<'a> {
                     width,
                     height,
                     form: f,
-                } => (*j, r.as_str(), *width, *height) == (jamo, role, w, h) && form != Form::Vowel && f.as_ref().is_none_or(|f| f == form.name()),
+                } => (*j, r.as_str(), *width, *height) == (jamo, role, w, h) && f.as_ref().is_none_or(|f| f == form.name()),
                 Target::Syllable(_) => false,
             })
             .max_by_key(|o| o.narrowness())

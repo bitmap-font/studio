@@ -1,7 +1,7 @@
 //! Hand drawn exceptions in the YAFF subset: label lines ending in `:`, then indented rows of `@` and `.`.
 //!
 //! Labels: `각:` (whole syllable), `각@16:` (only in variant `16`),
-//! `ㄱ.onset.5x4:` (jamo piece), `ㄱ.onset.5x4.side@8:` (piece in one context and variant).
+//! `ㄱ.onset.5x4:` (jamo piece; `onset`, `coda` or `vowel`), `ㄱ.onset.5x4.side@8:` (piece in one context and variant).
 
 use crate::engine::Bitmap;
 use crate::source::Diag;
@@ -9,7 +9,7 @@ use crate::source::Diag;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Syllable(char),
-    /// role is `onset` or `coda`; form is `side`, `below` or `coda`
+    /// role is `onset`, `coda` or `vowel`; an onset's form is `side` or `below`
     Piece {
         jamo: char,
         role: String,
@@ -77,11 +77,11 @@ fn label(text: &str) -> Option<(Target, Option<String>)> {
     };
     let target = match parts.as_slice() {
         [syllable] => Target::Syllable(single(syllable).filter(|c| ('가'..='힣').contains(c))?),
-        [jamo, role @ ("onset" | "coda"), size, form @ ..] => {
+        [jamo, role @ ("onset" | "coda" | "vowel"), size, form @ ..] => {
             let (w, h) = size.split_once('x')?;
             let form = match form {
                 [] => None,
-                [f @ ("side" | "below" | "coda")] => Some(f.to_string()),
+                [f @ ("side" | "below")] if *role == "onset" => Some(f.to_string()),
                 _ => return None,
             };
             Target::Piece {
