@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, COUNTER, DISTINCT, DROP, LAST_RESORT, SHARE, TERMS, THIN};
+use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, COUNTER, DISTINCT, LAST_RESORT, SHARE, TERMS};
 use crate::overrides::Target;
 use crate::project::{Jamo, Project, Variant, CODAS, ONSETS, VOWELS};
 use crate::source::{Diag, Edge, Side};
@@ -45,8 +45,9 @@ fn hash(jamo: &Jamo) -> u64 {
 }
 
 impl Cache {
-    fn render(&self, jamo: &Jamo, w: usize, h: usize, pen: Pen, neighbor: Neighbor) -> Arc<Vec<Candidate>> {
-        let key = (hash(jamo), w, h, pen, neighbor);
+    /// `source` is the hash of `jamo`'s strokes.
+    fn render(&self, jamo: &Jamo, source: u64, w: usize, h: usize, pen: Pen, neighbor: Neighbor) -> Arc<Vec<Candidate>> {
+        let key = (source, w, h, pen, neighbor);
         if let Some(found) = self.made.lock().unwrap().get(&key) {
             return found.clone();
         }
@@ -101,16 +102,6 @@ impl Piece {
     fn cost(&self) -> f64 {
         self.candidates.first().map_or(UNFIT, |c| c.cost)
     }
-    /// How far the best candidate leaves what the variant promises.
-    fn departure(&self) -> Departure {
-        match self.candidates.first() {
-            None => Departure::Unreadable,
-            Some(c) if c.terms[LAST_RESORT] >= engine::UNREADABLE => Departure::Unreadable,
-            Some(c) if c.terms[DROP] > 0.0 => Departure::Dropped,
-            Some(c) if c.terms[THIN] > 0.0 => Departure::Thinned,
-            Some(_) => Departure::None,
-        }
-    }
     pub fn bitmap(&self) -> Option<&Bitmap> {
         self.replaced.as_ref().map(|r| &r.0).or_else(|| self.candidates.first().map(|c| &c.bitmap))
     }
@@ -129,27 +120,15 @@ fn source(project: &Project, jamo: char, form: Form) -> &Jamo {
     side.unwrap_or_else(|| &project.jamo[&jamo.to_string()])
 }
 
-/// Worst last; a syllable departs as far as its worst part.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Departure {
-    None,
-    Thinned,
-    Dropped,
-    Unreadable,
-}
-
-/// How many of the 19 syllables of a frame are unreadable, lack a stroke or worse, and are
-/// thinned or worse. Frames are compared by this before their penalties.
-type Departures = [usize; 3];
-
 pub struct Pieces<'a> {
     project: &'a Project,
     variant: &'a Variant,
     cache: &'a Cache,
     made: HashMap<(char, Form, usize, usize), Arc<Piece>>,
+    /// stroke hash of every source, by the address of its `Jamo`
+    hashes: HashMap<*const Jamo, u64>,
     /// penalty of all 19 onsets in one box
     onset_sums: HashMap<(Form, usize, usize), f64>,
-    onset_departures: HashMap<(Form, usize, usize), [Departure; ONSETS.len()]>,
 }
 
 impl<'a> Pieces<'a> {
@@ -159,21 +138,22 @@ impl<'a> Pieces<'a> {
             variant,
             cache,
             made: HashMap::new(),
+            hashes: project.jamo.values().map(|j| (std::ptr::from_ref(j), hash(j))).collect(),
             onset_sums: HashMap::new(),
-            onset_departures: HashMap::new(),
         }
     }
 
     /// Engine candidates for a single (not clustered) jamo.
-    fn single(&self, jamo: char, form: Form, w: usize, h: usize) -> Vec<Candidate> {
+    fn single(&self, jamo: char, form: Form, w: usize, h: usize) -> Arc<Vec<Candidate>> {
         let own = source(self.project, jamo, form);
-        self.cache.render(own, w, h, self.variant.pen, form.neighbor()).as_ref().clone()
+        let hash = self.hashes[&std::ptr::from_ref(own)];
+        self.cache.render(own, hash, w, h, self.variant.pen, form.neighbor())
     }
 
     fn candidates(&self, jamo: char, form: Form, w: usize, h: usize) -> Vec<Candidate> {
         match self.project.cluster.get(&jamo) {
             Some(&parts) => self.cluster(parts, form, w, h),
-            None => self.single(jamo, form, w, h),
+            None => self.single(jamo, form, w, h).as_ref().clone(),
         }
     }
 
@@ -298,15 +278,6 @@ impl<'a> Pieces<'a> {
         let sum = ONSETS.iter().map(|&o| self.get(o, form, w, h).cost()).sum();
         self.onset_sums.insert((form, w, h), sum);
         sum
-    }
-
-    fn onset_departures(&mut self, form: Form, w: usize, h: usize) -> [Departure; ONSETS.len()] {
-        if let Some(&found) = self.onset_departures.get(&(form, w, h)) {
-            return found;
-        }
-        let found = ONSETS.map(|o| self.get(o, form, w, h).departure());
-        self.onset_departures.insert((form, w, h), found);
-        found
     }
 
     pub fn get(&mut self, jamo: char, form: Form, w: usize, h: usize) -> Arc<Piece> {
@@ -434,12 +405,12 @@ impl Project {
         self.cluster.get(&jamo).map_or(jamo, |p| p.0)
     }
     fn rest(&self, jamo: char) -> [f64; 4] {
-        let shape = &self.jamo[&self.head(jamo).to_string()].shape;
+        let shape = &self.jamo[&*self.head(jamo).encode_utf8(&mut [0; 4])].shape;
         let [x, y, w, h] = shape.rest.expect("loading requires `rest` on every part that precedes another");
         [x / shape.width, y / shape.height, w / shape.width, h / shape.height]
     }
     pub fn side(&self, jamo: char) -> Side {
-        let shape = &self.jamo[&self.head(jamo).to_string()].shape;
+        let shape = &self.jamo[&*self.head(jamo).encode_utf8(&mut [0; 4])].shape;
         shape.side().expect("loading requires a direction")
     }
 }
@@ -450,26 +421,49 @@ fn stages(project: &Project, vowel: char, coda: Option<char>) -> [Option<char>; 
     [coda, Some(v[0]), v.get(1).copied()]
 }
 
+/// What the sources say about the parts of one vowel and coda, whatever frame is tried.
+struct Layout {
+    sides: [Option<Side>; 3],
+    /// side margin of the parts stacked with a vowel that only lies below
+    margin: usize,
+    /// left margin of the coda
+    coda_left: usize,
+}
+
+impl Layout {
+    fn new(project: &Project, variant: &Variant, stages: [Option<char>; 3]) -> Self {
+        let inset = |share: f64| (share * variant.draw.0 as f64).round() as usize;
+        // a vowel that only lies below narrows the parts stacked with it by the margins of its `rest`
+        let vowels = || stages[1..].iter().flatten();
+        let margin = match vowels().all(|&v| matches!(project.side(v), Side::Bottom | Side::Top)) {
+            true => vowels().map(|&v| inset(project.rest(v)[0])).max().unwrap_or(0),
+            false => 0,
+        };
+        // the coda keeps its own side margin when nothing narrows the syllable
+        let coda_left = match (margin, stages[0]) {
+            (0, Some(coda)) => inset(project.rest(coda)[0]),
+            _ => margin,
+        };
+        Layout {
+            sides: stages.map(|j| j.map(|j| project.side(j))),
+            margin,
+            coda_left,
+        }
+    }
+}
+
 /// The box of every stage, and of the onset in what they leave over.
-fn boxes(project: &Project, variant: &Variant, stages: [Option<char>; 3], f: Frame) -> Option<([Option<Rect>; 3], Rect)> {
+fn boxes(variant: &Variant, layout: &Layout, f: Frame) -> Option<([Option<Rect>; 3], Rect)> {
     let (width, height) = variant.draw;
-    let inset = |share: f64| (share * width as f64).round() as usize;
-    // a vowel that only lies below narrows the parts stacked with it by the margins of its `rest`
-    let vowels = || stages[1..].iter().flatten();
-    let side = match vowels().all(|&v| matches!(project.side(v), Side::Bottom | Side::Top)) {
-        true => vowels().map(|&v| inset(project.rest(v)[0])).max().unwrap_or(0),
-        false => 0,
-    };
+    let side = layout.margin;
     let mut rest = Rect { x: 0, y: 0, w: width, h: height };
     let mut placed = [None; 3];
-    for (i, jamo) in stages.into_iter().enumerate() {
-        let Some(jamo) = jamo else { continue };
-        let (mut a, left_over) = place(rest, project.side(jamo), f[i].0, f[i].1)?;
+    for (i, toward) in layout.sides.into_iter().enumerate() {
+        let Some(toward) = toward else { continue };
+        let (mut a, left_over) = place(rest, toward, f[i].0, f[i].1)?;
         if i == 0 {
-            // the coda keeps its own side margin when nothing narrows the syllable
-            let left = if side > 0 { side } else { inset(project.rest(jamo)[0]) };
-            a.x += left;
-            a.w = a.w.checked_sub(left + side)?;
+            a.x += layout.coda_left;
+            a.w = a.w.checked_sub(layout.coda_left + side)?;
         }
         rest = left_over;
         placed[i] = Some(a);
@@ -505,29 +499,19 @@ fn extent(variant: &Variant, side: Side) -> (usize, usize) {
     }
 }
 
-fn frame_penalty(project: &Project, weights: Weights, variant: &Variant, stages: [Option<char>; 3], f: Frame) -> f64 {
+/// Gap and proportion penalty of giving one part placed before the onset this size and gap.
+fn stage_penalty(project: &Project, weights: Weights, variant: &Variant, jamo: char, (size, g): (usize, usize)) -> f64 {
     let pen = variant.pen;
-    let gap = |g: usize, side: Side| {
-        let squeeze = 1.5 * weights.squeeze * (pen.gap - g.min(pen.gap)) as f64;
-        // jamo standing side by side must not touch, whatever a crowded part may do inside
-        let least = if matches!(side, Side::Left | Side::Right) { pen.min_gap.max(1) } else { pen.min_gap };
-        let joined = if engine::thick(pen) && matches!(side, Side::Left | Side::Right) && g == 0 {
-            engine::UNREADABLE
-        } else {
-            0.0
-        };
-        let touching = if engine::thick(pen) && g == 0 { TOUCHING } else { 0.0 };
-        squeeze + weights.merge * least.saturating_sub(g) as f64 + joined + touching
-    };
-    stages
-        .into_iter()
-        .zip(f)
-        .filter_map(|(jamo, size)| Some((jamo?, size)))
-        .map(|(jamo, (size, g))| {
-            let got = size as f64 / extent(variant, project.side(jamo)).0 as f64;
-            gap(g, project.side(jamo)) + weights.proportion * (got - wanted(project, jamo)).powi(2)
-        })
-        .sum()
+    let side = project.side(jamo);
+    let beside = matches!(side, Side::Left | Side::Right);
+    let squeeze = 1.5 * weights.squeeze * (pen.gap - g.min(pen.gap)) as f64;
+    // jamo standing side by side must not touch, whatever a crowded part may do inside
+    let least = if beside { pen.min_gap.max(1) } else { pen.min_gap };
+    let joined = if engine::thick(pen) && beside && g == 0 { engine::UNREADABLE } else { 0.0 };
+    let touching = if engine::thick(pen) && g == 0 { TOUCHING } else { 0.0 };
+    let gap = squeeze + weights.merge * least.saturating_sub(g) as f64 + joined + touching;
+    let got = size as f64 / extent(variant, side).0 as f64;
+    gap + weights.proportion * (got - wanted(project, jamo)).powi(2)
 }
 
 fn choose_frame(pieces: &mut Pieces, stages: [Option<char>; 3]) -> Option<FrameChoice> {
@@ -550,42 +534,52 @@ fn choose_frame(pieces: &mut Pieces, stages: [Option<char>; 3]) -> Option<FrameC
         })
         .collect();
     let form = onset_form(project, stages);
+    let layout = Layout::new(project, variant, stages);
+    let penalties: Vec<Vec<f64>> = stages
+        .into_iter()
+        .zip(&options)
+        .map(|(jamo, list)| match jamo {
+            Some(jamo) => list.iter().map(|&o| stage_penalty(project, pieces.cache.weights, variant, jamo, o)).collect(),
+            None => Vec::new(),
+        })
+        .collect();
+    // costs by box, so that a frame seen before in part costs no lookup by jamo
+    let across = variant.draw.0 + 1;
+    let area = across * (variant.draw.1 + 1);
+    let mut part_costs = vec![None; 3 * area];
+    let mut onset_costs = vec![None; area];
 
-    let mut all: Vec<(Frame, f64, f64, Departures)> = Vec::new();
-    for &first in &options[0] {
-        for &second in &options[1] {
-            for &third in &options[2] {
+    let mut all: Vec<(Frame, f64, f64)> = Vec::new();
+    for (a, &first) in options[0].iter().enumerate() {
+        for (b, &second) in options[1].iter().enumerate() {
+            for (c, &third) in options[2].iter().enumerate() {
                 let frame = [first, second, third];
-                let Some((placed, onset)) = boxes(project, variant, stages, frame) else { continue };
-                let mut penalty = frame_penalty(project, pieces.cache.weights, variant, stages, frame);
+                let Some((placed, onset)) = boxes(variant, &layout, frame) else { continue };
+                let mut penalty: f64 = stages
+                    .iter()
+                    .zip(&penalties)
+                    .zip([a, b, c])
+                    .filter(|((jamo, _), _)| jamo.is_some())
+                    .map(|((_, list), at)| list[at])
+                    .sum();
                 if stages[0].is_some() {
                     // onset and coda of one syllable should be about the same height
                     penalty += BALANCE * onset.h.abs_diff(frame[0].0) as f64;
                 }
                 let mut shared = penalty;
-                let mut worst = Departure::None;
-                for (i, (jamo, b)) in stages.into_iter().zip(placed).enumerate() {
-                    if let (Some(j), Some(b)) = (jamo, b) {
-                        let piece = pieces.get(j, if i == 0 { Form::Coda } else { Form::Vowel }, b.w, b.h);
-                        shared += piece.cost();
-                        worst = worst.max(piece.departure());
+                for (i, (jamo, r)) in stages.into_iter().zip(placed).enumerate() {
+                    if let (Some(j), Some(r)) = (jamo, r) {
+                        shared += *part_costs[i * area + r.h * across + r.w].get_or_insert_with(|| pieces.get(j, if i == 0 { Form::Coda } else { Form::Vowel }, r.w, r.h).cost());
                     }
                 }
-                let onsets = pieces.onset_sum(form, onset.w, onset.h);
-                let departures = match engine::thick(pen) {
-                    true => {
-                        let each = pieces.onset_departures(form, onset.w, onset.h).map(|d| d.max(worst));
-                        [Departure::Unreadable, Departure::Thinned, Departure::Dropped].map(|at| each.iter().filter(|d| **d >= at).count())
-                    }
-                    false => [0; 3],
-                };
-                all.push((frame, penalty, onsets + ONSETS.len() as f64 * shared, departures));
+                let onsets = *onset_costs[onset.h * across + onset.w].get_or_insert_with(|| pieces.onset_sum(form, onset.w, onset.h));
+                all.push((frame, penalty, onsets + ONSETS.len() as f64 * shared));
             }
         }
     }
     // ties keep the enumeration order: wider gaps before narrower, smaller parts before larger
     all.sort_by(|a, b| a.2.total_cmp(&b.2));
-    let (frame, penalty, total, _) = *all.first()?;
+    let (frame, penalty, total) = *all.first()?;
     Some(FrameChoice {
         frame,
         penalty,
@@ -643,7 +637,8 @@ fn typeset_variant(project: &Project, variant: &Variant, cache: &Cache) -> Resul
                 e.insert(Arc::new(choice)).clone()
             }
         };
-        let (placed, onset_box) = boxes(project, variant, stages, frame.frame).expect("a chosen frame has boxes");
+        let layout = Layout::new(project, variant, stages);
+        let (placed, onset_box) = boxes(variant, &layout, frame.frame).expect("a chosen frame has boxes");
         let mut bitmap = Bitmap::new(variant.draw.0, variant.draw.1);
         let mut parts = Vec::new();
         let mut score = -frame.penalty;
@@ -723,6 +718,7 @@ pub fn full_strokes_fit(project: &Project, variant: &Variant, cache: &Cache) -> 
                 (min..=of).flat_map(|size| (pen.min_gap..=pen.gap).map(move |gap| (size, gap))).collect()
             });
             let form = onset_form(project, stages);
+            let layout = Layout::new(project, variant, stages);
             let mut left: Vec<char> = ONSETS.to_vec();
             let mut most = 0;
             for &first in &options[0] {
@@ -731,7 +727,7 @@ pub fn full_strokes_fit(project: &Project, variant: &Variant, cache: &Cache) -> 
                         if most == ONSETS.len() {
                             continue;
                         }
-                        let Some((placed, onset)) = boxes(project, variant, stages, [first, second, third]) else {
+                        let Some((placed, onset)) = boxes(variant, &layout, [first, second, third]) else {
                             continue;
                         };
                         let parts_full = stages.into_iter().zip(placed).enumerate().all(|(i, (jamo, b))| match (jamo, b) {
