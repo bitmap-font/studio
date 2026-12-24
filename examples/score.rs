@@ -195,24 +195,31 @@ fn main() {
         threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
     });
     println!("weight sets tried: {}", results.len());
-    let mut held_total = 0;
+    // weight sets tied on the other seven are equally defensible, so none of them may be picked
+    // for the held out one: the totals are the worst and the mean over each tie
+    let (mut worst_total, mut mean_total) = (0, 0.0);
     for jamo in "ㄱㄴㄷㄹㅁㅂㅋㅌ".chars() {
         let count = |r: &Vec<bool>, held: bool| entries.iter().zip(r).filter(|(e, ok)| (e.jamo == jamo) == held && **ok).count();
         let top = results.iter().map(|r| count(r, false)).max().unwrap();
-        // every weight set tied on the other seven is equally defensible: report their spread
         let tied: Vec<usize> = results.iter().filter(|r| count(r, false) == top).map(|r| count(r, true)).collect();
-        let first = tied[0];
-        held_total += first;
+        let worst = *tied.iter().min().unwrap();
+        let mean = tied.iter().sum::<usize>() as f64 / tied.len() as f64;
+        worst_total += worst;
+        mean_total += mean;
         let of = entries.iter().filter(|e| e.jamo == jamo).count();
         println!(
-            "{jamo}: trained {top}/{} | held out {first}/{of} (ties: {}, worst {}, best {})",
+            "{jamo}: trained {top}/{} | held out of {of}: worst {worst}, mean {mean:.1}, best {} (tied weight sets: {})",
             entries.len() - of,
-            tied.len(),
-            tied.iter().min().unwrap(),
-            tied.iter().max().unwrap()
+            tied.iter().max().unwrap(),
+            tied.len()
         );
     }
-    println!("held out total: {held_total}/{}", entries.len());
+    println!("held out total: worst {worst_total}/{n}, mean {mean_total:.1}/{n}", n = entries.len());
+    println!(
+        "only straddle, thin, drop, hidden, blot, relief and proportion move in the grid. squeeze, merge, shorten, \
+         symmetry, broken, counter, thin_inner, thin_vertical, thin_flat, share, fused and distinct are fixed, \
+         so this says nothing about them."
+    );
 
     println!("\n== DOSIyagi Boldface 16 (variant 16 and 8x2)");
     let iyagi: Vec<Vec<u32>> = include_str!("../testdata/ref/iyagi-bold-16.txt")
