@@ -10,14 +10,14 @@ use bitkodi::typeset::{typeset, Cache, Form, Pieces};
 
 struct Entry {
     jamo: char,
+    width: usize,
     height: usize,
     rows: String,
     contexts: Vec<Form>,
 }
 
-fn entries() -> Vec<Entry> {
-    include_str!("../testdata/ref/dalmoori-graded.txt")
-        .lines()
+fn entries(file: &str) -> Vec<Entry> {
+    file.lines()
         .filter(|l| !l.starts_with('#'))
         .map(|l| {
             let f: Vec<&str> = l.split(' ').collect();
@@ -32,6 +32,7 @@ fn entries() -> Vec<Entry> {
                 .collect();
             Entry {
                 jamo: f[0].chars().next().unwrap(),
+                width: f[1].parse().unwrap(),
                 height: f[2].parse().unwrap(),
                 rows: f[3].into(),
                 contexts,
@@ -52,7 +53,7 @@ fn grade(project: &Project, weights: Weights, entries: &[Entry]) -> Vec<(bool, b
                 .contexts
                 .iter()
                 .map(|&f| {
-                    let piece = pieces.get(e.jamo, f, 5, e.height);
+                    let piece = pieces.get(e.jamo, f, e.width, e.height);
                     let text = piece.bitmap().map_or(String::new(), |b| b.text().trim_end().replace('\n', "/"));
                     (f, text)
                 })
@@ -90,12 +91,55 @@ fn grid() -> Vec<Weights> {
     out
 }
 
+/// Combinations outside the graded set: compared and reported, never tuned on.
+fn other_pieces(project: &Project) {
+    let entries = entries(include_str!("../testdata/ref/dalmoori-other.txt"));
+    let graded = grade(project, Weights::default(), &entries);
+    println!("\n== other dalmoori pieces: {}/{} identical", graded.iter().filter(|g| g.0).count(), entries.len());
+    let groups = [
+        ("graded consonants, other widths", "ㄱㄴㄷㄹㅁㅂㅋㅌ"),
+        ("ㅍ", "ㅍ"),
+        ("slants and circles ㅅㅇㅈㅊㅎ", "ㅅㅇㅈㅊㅎ"),
+        ("double consonants", "ㄲㄸㅃㅆㅉ"),
+        ("compound codas", "ㄳㄵㄶㄺㄻㄼㄽㄾㄿㅀㅄ"),
+    ];
+    for (name, set) in groups {
+        let of: Vec<usize> = (0..entries.len()).filter(|&i| set.contains(entries[i].jamo)).collect();
+        // pixel agreement of the first context, so that near misses show
+        let (mut same, mut all) = (0, 0);
+        for &i in &of {
+            let want = entries[i].rows.replace('/', "");
+            let got = graded[i].2[0].1.replace('/', "");
+            same += want.chars().zip(got.chars()).filter(|(a, b)| a == b).count();
+            all += want.len();
+        }
+        println!(
+            "{name}: {}/{} identical, {:.0}% of pixels equal",
+            of.iter().filter(|&&i| graded[i].0).count(),
+            of.len(),
+            100.0 * same as f64 / all as f64
+        );
+    }
+    let mut report = String::new();
+    for (e, g) in entries.iter().zip(&graded).filter(|(_, g)| !g.0) {
+        let (form, got) = &g.2[0];
+        report += &format!("{} {}x{} {}: dalmoori | engine\n", e.jamo, e.width, e.height, form.name());
+        for (a, b) in e.rows.split('/').zip(got.split('/')) {
+            report += &format!("    {a} | {b}\n");
+        }
+    }
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("dalmoori-other-mismatches.txt"), report).unwrap();
+    println!("mismatches: out/dalmoori-other-mismatches.txt");
+}
+
 fn main() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/bitkodi");
     let (project, diags) = project::load(&project::read_dir(&dir).expect("project files"), "fonts/bitkodi/");
     let mut project = project.unwrap_or_else(|| panic!("{diags:?}"));
     project.overrides.clear();
-    let entries = entries();
+    let entries = entries(include_str!("../testdata/ref/dalmoori-graded.txt"));
 
     let graded = grade(&project, Weights::default(), &entries);
     let any = graded.iter().filter(|g| g.0).count();
@@ -120,6 +164,8 @@ fn main() {
             }
         }
     }
+
+    other_pieces(&project);
 
     println!("\n== leave one consonant out");
     let results: Vec<Vec<bool>> = std::thread::scope(|s| {

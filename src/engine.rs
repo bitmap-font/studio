@@ -74,6 +74,8 @@ pub struct Weights {
     /// part of a squeeze penalty removed when the middle bar is shortened
     pub relief: f64,
     pub hidden: f64,
+    /// per pixel a mirrored pair of x positions is off centre
+    pub symmetry: f64,
     pub blot: f64,
     pub broken: f64,
     pub distinct: f64,
@@ -91,6 +93,7 @@ impl Default for Weights {
             shorten: 0.3,
             relief: 0.6,
             hidden: 1.5,
+            symmetry: 0.5,
             blot: 2.0,
             broken: 4.0,
             distinct: 4.0,
@@ -348,6 +351,13 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
         .into_iter()
         .map(|pos| {
             let prop = w.proportion * proportion(&sk.u, &pos.iter().map(|&p| p as f64).collect::<Vec<_>>(), mx);
+            // a mirrored source must stay mirrored
+            let n = pos.len();
+            let lopsided: usize = (0..n / 2)
+                .filter(|&i| (sk.u[i] + sk.u[n - 1 - i] - 1.0).abs() < 1e-9)
+                .map(|i| (pos[i] + pos[n - 1 - i]).abs_diff(mx))
+                .sum();
+            let prop = prop + w.symmetry * lopsided as f64;
             let (mut squeeze, mut merge) = (0.0, 0.0);
             for (i, a) in vertical.iter().enumerate() {
                 for b in &vertical[i + 1..] {
@@ -630,6 +640,16 @@ pub fn render(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Ne
                         let stub =
                             |end: (usize, usize), py: usize| !horizontal.iter().any(|h| touches(end, h)) && horizontal.iter().any(|h| touches((end.0, h.a.1), v)) && covered(py);
                         if (y0..y1).all(covered) || y1 > y0 && (stub(top, y0) || stub(bottom, y1 - 1)) {
+                            terms[HIDDEN] += w.hidden;
+                        }
+                    }
+                    // a short bar swallowed by a longer one is gone
+                    for a in &horizontal {
+                        let swallowed = horizontal.iter().any(|b| {
+                            let inside = xr(b).0 <= xr(a).0 && xr(a).1 <= xr(b).1 && xr(a) != xr(b);
+                            a.a.1 != b.a.1 && inside && row(a.a).0 == row(b.a).0 && kind(a.a.1) != Line::Drop && kind(b.a.1) != Line::Drop
+                        });
+                        if a.ellipse.is_none() && swallowed {
                             terms[HIDDEN] += w.hidden;
                         }
                     }
