@@ -16,6 +16,9 @@ use crate::source::{Diag, Edge, Side};
 const KEEP: usize = 6;
 /// frame penalty per row of height difference between onset and coda
 const BALANCE: f64 = 1.5;
+/// parts of a thick pen stacked with no blank between them: dearer than any reshaping of a part,
+/// far cheaper than thinning one
+const TOUCHING: f64 = 20.0;
 /// cost of a part that has no room for its strokes
 const UNFIT: f64 = 100_000.0;
 
@@ -513,7 +516,8 @@ fn frame_penalty(project: &Project, weights: Weights, variant: &Variant, stages:
         } else {
             0.0
         };
-        squeeze + weights.merge * least.saturating_sub(g) as f64 + joined
+        let touching = if engine::thick(pen) && g == 0 { TOUCHING } else { 0.0 };
+        squeeze + weights.merge * least.saturating_sub(g) as f64 + joined + touching
     };
     stages
         .into_iter()
