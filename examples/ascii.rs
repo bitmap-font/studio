@@ -12,7 +12,10 @@ use bitkodi::ttf;
 use freetype::face::LoadFlag;
 use harfbuzz_sys as hb;
 
-const SENTENCES: [&str; 5] = [
+const SENTENCES: [&str; 8] = [
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+    "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~",
     "The quick brown fox jumps over the lazy dog.",
     "SPHINX OF BLACK QUARTZ, JUDGE MY VOW",
     "0123456789 0O 1lI| 5S 2Z 8B rnm uvw",
@@ -20,8 +23,21 @@ const SENTENCES: [&str; 5] = [
     "한글 Hangul 섞어 쓰기 2026년 12월 26일, 가격 3,900원(VAT 포함)",
 ];
 
+/// Where ligatures are met: prose, then TypeScript, Rust and HTML.
+const LIGATURES: [&str; 8] = [
+    "offer office fluffy first fit after fjord city butter",
+    "A -> B <- C <-> D => E  잠깐... 그--만",
+    "if (a === b && c !== d) f = (x) => x >= 1 || x <= -1; // ok",
+    "fn f(v: &[u8]) -> Option<u8> { v.iter().map(|b| b + 1) } /* :: */",
+    "let x := y |> f <| z; std::fmt != core == 2",
+    "<div id=\"a\"><br/><!-- note --> <></> </div>",
+    "===== ----- >>>> ///// :::: .... **** ##### !!=",
+    "!== <!-- </> =>> --> <= >= == = != -",
+];
+
 /// Rows of the ink of `text`, `height` pixels tall.
-fn shape(file: &[u8], face: &freetype::Face, height: usize, ascent: i32, text: &str) -> Vec<Vec<bool>> {
+/// Without `ligatures`, `calt` and `liga` are switched off.
+fn shape(file: &[u8], face: &freetype::Face, height: usize, ascent: i32, text: &str, ligatures: bool) -> Vec<Vec<bool>> {
     let unit = (1024 / height) as i32;
     let mut rows = vec![Vec::new(); height];
     unsafe {
@@ -31,7 +47,13 @@ fn shape(file: &[u8], face: &freetype::Face, height: usize, ascent: i32, text: &
         let buffer = hb::hb_buffer_create();
         hb::hb_buffer_add_utf8(buffer, text.as_ptr().cast(), text.len() as i32, 0, text.len() as i32);
         hb::hb_buffer_guess_segment_properties(buffer);
-        hb::hb_shape(font, buffer, std::ptr::null(), 0);
+        let off = [b"calt", b"liga"].map(|tag| hb::hb_feature_t {
+            tag: u32::from_be_bytes(*tag),
+            value: 0,
+            start: 0,
+            end: u32::MAX,
+        });
+        hb::hb_shape(font, buffer, off.as_ptr(), if ligatures { 0 } else { off.len() as u32 });
         let mut n = 0;
         let infos = std::slice::from_raw_parts(hb::hb_buffer_get_glyph_infos(buffer, &mut n), n as usize);
         let positions = std::slice::from_raw_parts(hb::hb_buffer_get_glyph_positions(buffer, &mut n), n as usize);
@@ -143,9 +165,13 @@ fn main() {
             let file = write(font, &none, &v.name, project.timestamp).unwrap();
             let face = library.new_memory_face(file.clone(), 0).unwrap();
             face.set_pixel_sizes(0, v.cell.1 as u32).unwrap();
-            let lines: Vec<_> = SENTENCES.iter().map(|s| shape(&file, &face, v.cell.1, v.draw.1 as i32, s)).collect();
-            save(&out.join(format!("{name}.png")), &lines, if v.cell.1 == 8 { 6 } else { 4 });
-            save(&out.join(format!("{name}-1x.png")), &lines, 1);
+            let lines = |texts: &[&str], ligatures| -> Vec<_> { texts.iter().map(|s| shape(&file, &face, v.cell.1, v.draw.1 as i32, s, ligatures)).collect() };
+            let scale = if v.cell.1 == 8 { 6 } else { 4 };
+            let sentences = lines(&SENTENCES, true);
+            save(&out.join(format!("{name}.png")), &sentences, scale);
+            save(&out.join(format!("{name}-1x.png")), &sentences, 1);
+            save(&out.join(format!("{name}-ligatures.png")), &lines(&LIGATURES, true), scale);
+            save(&out.join(format!("{name}-ligatures-off.png")), &lines(&LIGATURES, false), scale);
         }
     }
 }

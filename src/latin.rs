@@ -19,9 +19,11 @@ pub fn characters() -> impl Iterator<Item = char> + Clone {
 }
 
 /// Ligatures of punctuation, in both widths.
-pub const SYMBOL_LIGATURES: &[&str] = &[];
+pub const SYMBOL_LIGATURES: &[&str] = &[
+    "->", "<-", "<->", "=>", "-->", "<!--", "==", "===", "!=", "!==", "<=", ">=", "::", ":=", "//", "/*", "*/", "|>", "<|", "--", "...",
+];
 /// Ligatures of letters, in the proportional family only: half width keeps one letter a cell.
-pub const LETTER_LIGATURES: &[&str] = &[];
+pub const LETTER_LIGATURES: &[&str] = &["ff", "fi", "fl", "ffi", "ffl"];
 
 /// The characters that, right before or right after a symbol ligature, make it part of a longer run
 /// which is left as typed: `=====`, `>>>>`, `<==`.
