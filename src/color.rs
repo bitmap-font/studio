@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use crate::emoji::{blocker, invisible, text_default, Picture, Sequence, VS15, VS16};
+use crate::emoji::{invisible, lacking, text_default, Picture, Sequence, VS15, VS16};
 use crate::engine::Bitmap;
 use crate::ttf::{contours, u16be, u32be, words};
 
@@ -104,7 +104,7 @@ fn spellings(sequence: &[u32], cmap: &BTreeMap<u32, u16>, presented: &BTreeMap<u
 /// Lays out the glyphs for `pictures`, the first of them taking id `first`. `text` is the cmap of
 /// the glyphs before them, which stay what their characters show as text.
 pub fn build(pictures: &BTreeMap<Sequence, Picture>, text: &BTreeMap<u32, u16>, draw: (usize, usize), missing: &Bitmap, unit: i32, first: usize) -> Result<Color, String> {
-    let pictures: BTreeMap<&Sequence, &Picture> = pictures.iter().filter(|p| blocker(p.0, pictures, |c| text.contains_key(&c)).is_none()).collect();
+    let pictures: BTreeMap<&Sequence, &Picture> = pictures.iter().filter(|p| lacking(p.0, pictures, |c| text.contains_key(&c)).is_empty()).collect();
     if pictures.is_empty() {
         return Ok(Color::default());
     }
@@ -128,6 +128,7 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, text: &BTreeMap<u32, u16>, 
                     zero_width.insert(glyph);
                     glyph
                 }
+                // only a regional indicator gets here, see `lacking`
                 None => glyphs.push(missing.clone())?,
             };
             cmap.insert(c, glyph);

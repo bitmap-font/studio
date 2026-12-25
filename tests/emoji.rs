@@ -46,8 +46,8 @@ fn write_png(path: &Path, image: &Image) {
     encoder.write_header().unwrap().write_image_data(&data).unwrap();
 }
 
-/// Drawn in both sizes. U+1F469 and U+1F467 are left out: the family needs them without a picture.
-const NAMES: [&str; 16] = [
+/// Drawn in both sizes. The keycap waits: the font has no `1`.
+const NAMES: [&str; 21] = [
     "1f600",
     "2764-fe0f",
     "1f44d",
@@ -64,6 +64,11 @@ const NAMES: [&str; 16] = [
     "2640",
     "1f3c3-200d-2640-fe0f",
     "1f3f3-fe0f",
+    "1f469",
+    "1f467",
+    "1f525",
+    "1f308",
+    "1f3c3",
 ];
 /// drawn in 14x14 only
 const ONE_SIZE: &str = "1f680";
@@ -368,12 +373,98 @@ fn check_tells_what_is_not_drawn_and_passes() {
     let all = all.join("\n");
     assert!(all.contains("14x14/1f680.png:1: warning: no 7x7 picture"), "{all}");
     for size in ["7x7", "14x14"] {
-        for part in ["U+1F469", "U+1F467"] {
-            assert!(all.contains(&format!("emoji/{size}:1: warning: {part} has no picture")), "{size} {part}:\n{all}");
+        let keycap = format!("{size}/31-fe0f-20e3.png:1: warning: skipped: no picture or text glyph of its own for U+0031, U+20E3;");
+        assert!(all.contains(&keycap), "{all}");
+    }
+    let flags: Vec<&str> = all.lines().filter(|l| l.contains("flags take")).collect();
+    assert_eq!(flags.len(), 1, "{all}");
+    assert!(flags[0].ends_with("U+1F1F0, U+1F1F7"), "{all}");
+}
+
+/// The code points `file` maps beyond those of a font without emoji, and whether each shows the box.
+fn added(file: Vec<u8>, plain: &[u8]) -> BTreeMap<u32, bool> {
+    let library = freetype::Library::init().unwrap();
+    let plain = library.new_memory_face(plain.to_vec(), 0).unwrap();
+    let face = library.new_memory_face(file, 0).unwrap();
+    face.set_pixel_sizes(0, 16).unwrap();
+    let ink = |glyph| freetype_pixels(&face, glyph, 16);
+    let missing = ink(0);
+    (0..=0x10FFFF)
+        .filter(|&c| plain.get_char_index(c as usize).is_none())
+        .filter_map(|c| Some((c, ink(face.get_char_index(c as usize)?) == missing)))
+        .collect()
+}
+
+/// (sequence file, how it is typed, the parts it waits for)
+const WAITING: [(&str, &str, &[&str]); 4] = [
+    ("1f468-200d-1f469-200d-1f467", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", &["1f468", "1f469", "1f467"]),
+    ("1f44d-1f3fd", "\u{1F44D}\u{1F3FD}", &["1f44d", "1f3fd"]),
+    ("2764-fe0f-200d-1f525", "\u{2764}\u{FE0F}\u{200D}\u{1F525}", &["2764", "1f525"]),
+    (
+        "1f3f4-e0067-e0062-e0065-e006e-e0067-e007f",
+        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+        &["1f3f4"],
+    ),
+];
+
+/// A font builds without the parts of a sequence and maps none of them; drawing them revives it.
+/// Each size decides for itself, and only the letters of a drawn flag are ever boxes.
+#[test]
+fn a_sequence_waits_for_its_parts_and_only_flag_letters_are_boxes() {
+    let (project, fonts) = check_dir(&source_project(), &Default::default()).result.unwrap();
+    for (variant, size) in [("16", 14), ("8", 7)] {
+        let font = fonts.iter().find(|f| f.variant.id == variant).unwrap();
+        let write = |names: &[&str]| {
+            let pictures = names
+                .iter()
+                .map(|n| {
+                    let (sequence, mut picture) = solid(bitkodi::emoji::parse_name(n).unwrap());
+                    picture.size = font.variant.draw.0;
+                    picture.pixels = vec![Some([1, 2, 3]); picture.size * picture.size];
+                    (sequence, picture)
+                })
+                .collect();
+            bitkodi::ttf::write(font, &pictures, "Parts", project.timestamp).unwrap()
+        };
+        let plain = write(&[]);
+        for (name, text, parts) in WAITING {
+            assert_eq!(write(&[name]), plain, "{name} alone changes the {size}px font");
+            let all: Vec<&str> = parts.iter().copied().chain([name]).collect();
+            let file = write(&all);
+            Shaper::new(file.clone()).glyph(text);
+            assert!(added(file, &plain).values().all(|&boxed| !boxed), "{name} in {size}px");
+            for (i, part_name) in parts.iter().enumerate() {
+                let mut short = all.clone();
+                short.remove(i);
+                let map = added(write(&short), &plain);
+                let part = bitkodi::emoji::parse_name(part_name).unwrap()[0];
+                assert!(!map.contains_key(&part) && map.values().all(|&boxed| !boxed), "{name} without {part_name}");
+            }
+        }
+        let file = write(&["1f1f0-1f1f7", "31-fe0f-20e3"]);
+        Shaper::new(file.clone()).glyph("\u{1F1F0}\u{1F1F7}");
+        let map = added(file, &plain);
+        let boxes: Vec<u32> = map.iter().filter(|e| *e.1).map(|e| *e.0).collect();
+        assert_eq!(boxes, [0x1F1F0, 0x1F1F7]);
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), [0xFE0F, 0x1F1F0, 0x1F1F7], "nothing for the keycap");
+    }
+
+    // drawn in 14x14 only: the 7x7 family still waits
+    let temp = Temp::new("sizes");
+    copy_project(&temp.0);
+    for size in [14, 7] {
+        let folder = temp.0.join(format!("emoji/{size}x{size}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["1f44d-1f3fd", "1f44d", "1f3fd"] {
+            if (size, name) != (7, "1f3fd") {
+                write_png(&folder.join(format!("{name}.png")), &picture(size, 0));
+            }
         }
     }
-    assert!(!all.contains("U+200D has no") && !all.contains("U+1F3FD has no"), "{all}");
-    assert!(all.contains("14x14/31-fe0f-20e3.png:1: warning: skipped: this font has no U+0031"), "{all}");
+    let checked = check_dir(&temp.0, &Default::default());
+    let skipped: Vec<String> = checked.diags.iter().map(ToString::to_string).filter(|d| d.contains("skipped")).collect();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("7x7/1f44d-1f3fd.png") && skipped[0].contains("U+1F3FD"), "{skipped:?}");
 }
 
 fn solid(sequence: Vec<u32>) -> (Vec<u32>, Picture) {
@@ -394,7 +485,11 @@ fn a_font_past_its_limits_is_an_error_and_a_large_ligature_table_still_shapes() 
     assert!(error.contains("65535 glyphs"), "{error}");
 
     // 100 first characters with 80 sequences each: more than one 64 KiB subtable of ligatures
-    let many = (0..100).flat_map(|a| (0..80).map(move |b| solid(vec![0x20000 + a, 0x200D, 0x21000 + b]))).collect();
+    let many = (0..100)
+        .flat_map(|a| (0..80).map(move |b| solid(vec![0x20000 + a, 0x200D, 0x21000 + b])))
+        .chain((0..100).map(|a| solid(vec![0x20000 + a])))
+        .chain((0..80).map(|b| solid(vec![0x21000 + b])))
+        .collect();
     let file = bitkodi::ttf::write(font, &many, "Big", project.timestamp).unwrap();
     let shaper = Shaper::new(file);
     let mut seen = std::collections::HashSet::new();
@@ -420,13 +515,16 @@ fn the_shipped_pictures_have_no_error() {
 fn a_sequence_waits_for_the_text_character_it_is_built_on() {
     let (project, mut fonts) = check_dir(&source_project(), &Default::default()).result.unwrap();
     let mut font = fonts.pop().unwrap();
-    let pictures: BTreeMap<_, _> = [vec![0x31, 0x20E3], vec![0x1F3C3, 0x200D, 0x2640], vec![0x1F600]].into_iter().map(solid).collect();
+    let pictures: BTreeMap<_, _> = [vec![0x31, 0x20E3], vec![0x20E3], vec![0x1F3C3, 0x200D, 0x2640], vec![0x1F600]]
+        .into_iter()
+        .map(solid)
+        .collect();
     let library = freetype::Library::init().unwrap();
     let write = |font: &_| bitkodi::ttf::write(font, &pictures, "Keys", project.timestamp).unwrap();
 
     let file = write(&font);
     let face = library.new_memory_face(file, 0).unwrap();
-    for c in ['1', '\u{20E3}', '\u{2640}', '\u{1F3C3}', '\u{200D}'] {
+    for c in ['1', '\u{2640}', '\u{1F3C3}', '\u{200D}'] {
         assert_eq!(face.get_char_index(c as usize), None, "{c:?} is taken from other fonts");
     }
     assert!(face.get_char_index(0x1F600).is_some());

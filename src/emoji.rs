@@ -3,7 +3,7 @@
 //! A file is named after its code points in hex, joined by `-` (`1f600.png`, `1f1f0-1f1f7.png`).
 //! U+FE0F says nothing about which emoji it is, so it may be written or left out.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use crate::source::Diag;
@@ -150,14 +150,26 @@ pub fn invisible(c: u32) -> bool {
 /// The code points of an emoji, without U+FE0F.
 pub type Sequence = Vec<u32>;
 
-/// Why a font leaves a sequence out: the first of its characters that is text on its own (a keycap's
-/// digit, `♀`) and that the font neither draws as text nor has a picture of. Mapping it, as the
-/// ligature needs, would hide that character of every font behind this one.
-pub fn blocker(sequence: &[u32], pictures: &BTreeMap<Sequence, Picture>, text: impl Fn(u32) -> bool) -> Option<u32> {
-    if sequence.len() < 2 {
-        return None;
-    }
-    sequence.iter().copied().find(|&c| text_default(c) && !pictures.contains_key(&vec![c]) && !text(c))
+/// The letters flags are spelled with.
+pub fn regional_indicator(c: u32) -> bool {
+    (0x1F1E6..=0x1F1FF).contains(&c)
+}
+
+/// The visible parts of a sequence that have no glyph of their own, neither a picture nor `text` of
+/// the font. A font leaves such a sequence out: to form the ligature it would have to map those
+/// characters to empty boxes and so hide them from every font behind it.
+///
+/// Regional indicators are let through, so that one flag can be drawn without the alphabet: the
+/// letters a drawn flag uses are the only characters that may show as a box.
+pub fn lacking(sequence: &[u32], pictures: &BTreeMap<Sequence, Picture>, text: impl Fn(u32) -> bool) -> BTreeSet<u32> {
+    let parts = sequence.iter().copied().filter(|_| sequence.len() > 1);
+    parts
+        .filter(|&c| !invisible(c) && !regional_indicator(c) && !pictures.contains_key(&vec![c]) && !text(c))
+        .collect()
+}
+
+fn code_points(list: &BTreeSet<u32>) -> String {
+    list.iter().map(|c| format!("U+{c:04X}")).collect::<Vec<_>>().join(", ")
 }
 
 /// `size` rows of `size` pixels, top row first; `None` is transparent.
@@ -191,28 +203,28 @@ pub struct Emoji {
 }
 
 impl Emoji {
-    /// Which sequences a font with the text characters `text` leaves out, and which of their parts
-    /// it can only draw as a box. `prefix` is prepended to file names.
+    /// Which sequences a font with the text characters `text` leaves out, size by size, and in one
+    /// line what drawing flags costs. `prefix` is prepended to file names.
     pub fn sequence_notices(&self, prefix: &str, text: &HashSet<u32>) -> Vec<Diag> {
         let mut diags = Vec::new();
-        for (&size, pictures) in &self.sizes {
-            let mut boxed: BTreeMap<u32, &str> = BTreeMap::new();
-            for (sequence, picture) in pictures.iter().filter(|p| p.0.len() > 1) {
-                if let Some(c) = blocker(sequence, pictures, |c| text.contains(&c)) {
-                    let message = format!("skipped: this font has no U+{c:04X} of its own, and taking it for the emoji would hide that character of other fonts");
+        let mut letters = BTreeSet::new();
+        for pictures in self.sizes.values() {
+            for (sequence, picture) in pictures {
+                let lacking = lacking(sequence, pictures, |c| text.contains(&c));
+                if !lacking.is_empty() {
+                    let message = format!("skipped: no picture or text glyph of its own for {}; it is drawn once each has one", code_points(&lacking));
                     diags.push(Diag::warning(&picture.file, 1, message));
-                    continue;
-                }
-                let drawn = |c: u32| invisible(c) || pictures.contains_key(&vec![c]) || text.contains(&c);
-                for &c in sequence.iter().filter(|&&c| !drawn(c)) {
-                    boxed.entry(c).or_insert(&picture.file);
+                } else if sequence.len() > 1 {
+                    letters.extend(sequence.iter().copied().filter(|&c| regional_indicator(c)));
                 }
             }
-            for (c, needed_by) in boxed {
-                let at = format!("{prefix}emoji/{}", folder(size));
-                let message = format!("U+{c:04X} has no picture and draws as an empty box on its own (part of {needed_by})");
-                diags.push(Diag::warning(&at, 1, message));
-            }
+        }
+        if !letters.is_empty() {
+            let message = format!(
+                "flags take these letters from other fonts, so an undrawn flag spelled with two of them shows their pictures or empty boxes: {}",
+                code_points(&letters)
+            );
+            diags.push(Diag::warning(&format!("{prefix}emoji"), 1, message));
         }
         diags
     }

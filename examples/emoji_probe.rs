@@ -1,4 +1,4 @@
-//! Fonts that tell which colour table an application draws, in `target/emoji-probe/`:
+//! Fonts that tell which colour table an application draws, in `target/emoji-probe-v2/`:
 //! COLR only, SVG only, both (red against blue) and an emoji-only sbix font, with `probe.html` and
 //! `probe.txt`. The pictures are throwaway shapes drawn here, also saved under `emoji/14x14/`.
 
@@ -123,6 +123,7 @@ fn art() -> Vec<(&'static str, Shape)> {
         ("1f469", Box::new(|x, y| person(x, y, 7.0, 1.0, 4.0, RED, GREEN))),
         ("1f467", Box::new(|x, y| person(x, y, 7.0, 3.0, 3.2, TONE, PINK))),
         ("31-fe0f-20e3", Box::new(keycap)),
+        ("20e3", Box::new(|x, y| (within(x, y, (1, 1, 12, 12)) && !within(x, y, (3, 3, 8, 8))).then_some(BLACK))),
     ]
 }
 
@@ -359,7 +360,7 @@ fn with_one(mut font: Font, like: Glyph) -> Font {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let out = root.join("target/emoji-probe");
+    let out = root.join("target/emoji-probe-v2");
     std::fs::create_dir_all(&out)?;
 
     let checked = check_dir(&root.join("fonts/bitkodi"), &Default::default());
