@@ -344,6 +344,52 @@ fn both_widths_are_built_the_same_twice_and_say_what_they_are() {
     assert_ne!(Built::new(&font, true, &Default::default()).file, Built::new(&font, false, &Default::default()).file);
 }
 
+/// The rows of README's table, counted from the top: capital top, x-height top, the row on the
+/// baseline, the bottom of a descender.
+fn lines(variant: &str) -> [usize; 4] {
+    match variant {
+        "8" => [0, 2, 5, 6],
+        "8x2" | "16" => [0, 4, 11, 13],
+        other => panic!("no metrics for {other}"),
+    }
+}
+
+/// Drawings that leave those rows on purpose: variant, width, character, first and last inked row.
+const OFF_THE_LINES: [(&str, &str, char, usize, usize); 2] = [
+    // the tail of Q goes down into the descender rows, away from O
+    ("8x2", "half", 'Q', 0, 13),
+    ("16", "half", 'Q', 0, 13),
+];
+
+#[test]
+fn capitals_digits_and_small_letters_stand_on_the_lines_of_the_table() {
+    let mut wrong = Vec::new();
+    every(|name, font, _, set, _| {
+        let [cap, x, base, descender] = lines(&font.variant.id);
+        let (variant, width) = name.split_once(' ').unwrap();
+        for art in set.chars.iter().chain(set.ligatures.iter().filter(|a| LETTER_LIGATURES.contains(&a.text.as_str()))) {
+            // ascenders and dots have no row in the table, so only the bottom of those is measured
+            let (top, bottom) = match art.text.chars().next().unwrap() {
+                _ if art.text.len() > 1 => (None, base),
+                'A'..='Z' | '0'..='9' => (Some(cap), base),
+                'j' => (None, descender),
+                'g' | 'p' | 'q' | 'y' => (Some(x), descender),
+                'b' | 'd' | 'f' | 'h' | 'i' | 'k' | 'l' | 't' => (None, base),
+                'a'..='z' => (Some(x), base),
+                _ => continue,
+            };
+            let inked: Vec<usize> = (0..art.bitmap.height()).filter(|&y| art.bitmap.rows[y] != 0).collect();
+            let found = (inked[0], inked[inked.len() - 1]);
+            let off = OFF_THE_LINES.iter().find(|e| (e.0, e.1, e.2.to_string()) == (variant, width, art.text.clone()));
+            let expected = off.map_or((top.unwrap_or(found.0), bottom), |e| (e.3, e.4));
+            if found != expected {
+                wrong.push(format!("{name} {}: rows {found:?}, expected {expected:?}", art.text));
+            }
+        }
+    });
+    assert!(wrong.is_empty(), "{} off their lines:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// The drawing of `label` in `text`, its label line included.
 fn block<'a>(text: &'a str, label: &str) -> &'a str {
     let start = text.find(&format!("'{label}':\n")).unwrap();
