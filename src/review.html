@@ -15,6 +15,8 @@
   .cell.changed { border-color: #c60; }
   canvas { image-rendering: pixelated; margin: 0 3px; vertical-align: top; }
   pre { line-height: 1; margin: 4px 0; }
+  .emoji { border: 1px solid #ddd; padding: 4px; text-align: center; }
+  .emoji figure { display: inline-block; margin: 0 4px; vertical-align: top; }
   .lost { color: #666; border-top: 1px dotted #ccc; }
   h3 { margin-bottom: 4px; }
   .same { word-break: break-all; }
@@ -25,6 +27,7 @@
     <label><input type="radio" name="view" value="changed" checked> 바뀐 음절</label>
     <label><input type="radio" name="view" value="low"> 점수 낮은 순</label>
     <label><input type="radio" name="view" value="text"> 문장</label>
+    <label><input type="radio" name="view" value="emoji"> 이모지</label>
     <input id="text" placeholder="비교할 문장" value="다람쥐 헌 쳇바퀴에 타고파 Aa 123" size="30">
     <select id="width"><option value="half">반각</option><option value="proportional">비례폭</option></select>
     <label><input type="radio" name="view" value="ascii"> ASCII</label>
@@ -71,6 +74,33 @@ function cell(glyph) {
   return b;
 }
 
+function paint(rows, scale) {
+  const c = document.createElement("canvas");
+  c.width = rows[0].length * scale;
+  c.height = rows.length * scale;
+  const g = c.getContext("2d");
+  // a checkerboard under the transparent pixels, so that white ones show
+  rows.forEach((row, y) => row.forEach((colour, x) => {
+    g.fillStyle = colour ?? ((x + y) % 2 ? "#ddd" : "#f4f4f4");
+    g.fillRect(x * scale, y * scale, scale, scale);
+  }));
+  return c;
+}
+
+function emojiCell(emoji) {
+  const box = el("div", undefined, "emoji");
+  box.append(el("div", `${emoji.text} ${emoji.code}`));
+  for (const variant of emoji.variants) {
+    const figure = el("figure");
+    // the same height on screen for every variant: 7px pictures twice as large
+    if (variant.rows) figure.append(paint(variant.rows, 112 / variant.rows.length), draw(variant.mono, 112 / variant.mono.length));
+    else figure.append(el("div", variant.size ? `${variant.size} 그림 없음` : "이모지를 쓰지 않는 갈래"));
+    figure.append(el("figcaption", `${variant.v} 색 · 단색`));
+    box.append(figure);
+  }
+  return box;
+}
+
 async function get(path, params) {
   const query = new URLSearchParams({ v: $("variant").value, ...params });
   const r = await fetch(`${path}?${query}`);
@@ -104,6 +134,7 @@ async function refresh() {
       return [heading("95자"), ...set.characters.map(cell), heading("합자 / 따로 쓴 모양"), ...set.ligatures.map(cell)];
     });
   }
+  if (view === "emoji") shown = (await get("/api/emoji")).emoji.map(emojiCell);
   $("list").replaceChildren(...(shown ?? glyphs.map(cell)));
   $("status").textContent = `#${state.version} · 바뀐 음절 ${state.changedTotal}` + (state.changedTotal > 300 ? " (300개 표시)" : "") + ` · 다시 만들기 ${state.rebuildMs}ms`;
   if (selected) await show();

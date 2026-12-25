@@ -1,12 +1,13 @@
 //! Fonts that tell which colour table an application draws, in `target/emoji-probe-v2/`:
 //! COLR only, SVG only, both (red against blue) and an emoji-only sbix font, with `probe.html` and
-//! `probe.txt`. The pictures are throwaway shapes drawn here, also saved under `emoji/14x14/`.
+//! `probe.txt`. The pictures are throwaway shapes drawn here.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use bitkodi::check::check_dir;
-use bitkodi::emoji::{parse_name, text_default, Picture, Sequence};
+use bitkodi::emoji::{parse_label, text_default, Picture, Sequence};
+use bitkodi::engine::Bitmap;
 use bitkodi::typeset::Font;
 use harfbuzz_sys as hb;
 
@@ -130,13 +131,21 @@ fn draw() -> Pictures {
     art()
         .into_iter()
         .map(|(name, shape)| {
-            let pixels = (0..SIDE * SIDE).map(|i| shape(i % SIDE, i / SIDE)).collect();
+            let pixels: Vec<_> = (0..SIDE * SIDE).map(|i| shape(i % SIDE, i / SIDE)).collect();
+            let label: Vec<String> = name.split('-').map(|c| format!("u+{c}")).collect();
+            // the silhouette, which shows black where neither colour table is drawn
+            let mut mono = Bitmap::new(SIDE, SIDE);
+            for (i, _) in pixels.iter().enumerate().filter(|p: &(usize, &Option<Rgb>)| p.1.is_some()) {
+                mono.set(i % SIDE, i / SIDE);
+            }
             let picture = Picture {
-                file: format!("{name}.png"),
+                file: name.to_string(),
+                line: 1,
                 size: SIDE,
                 pixels,
+                mono,
             };
-            (parse_name(name).expect("an emoji name"), picture)
+            (parse_label(&label.join(", ")).expect("an emoji label").0, picture)
         })
         .collect()
 }
@@ -358,12 +367,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let pictures = draw();
     let write = |font: &Font, pictures: &Pictures, family: &str| bitkodi::ttf::write(font, pictures, family, project.timestamp);
-
-    let sources = out.join("emoji/14x14");
-    std::fs::create_dir_all(&sources)?;
-    for picture in pictures.values() {
-        std::fs::write(sources.join(&picture.file), png(picture, 1))?;
-    }
 
     let mut built = Vec::new();
     let mut save = |family: &'static str, bytes: Vec<u8>| -> std::io::Result<()> {

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use crate::emoji::{invisible, lacking, text_default, Picture, Sequence, VS15, VS16};
+use crate::emoji::{invisible, lacking, text_default, text_on_request, Picture, Sequence, VS15, VS16};
 use crate::engine::Bitmap;
 use crate::gsub::Ligatures;
 use crate::ttf::{contours, u16be, u32be, words};
@@ -117,6 +117,8 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, text: &BTreeMap<u32, u16>, 
     // text-default character to its colour glyph
     let mut presented = BTreeMap::new();
     let (mut as_text, mut as_emoji) = (BTreeSet::new(), BTreeMap::new());
+    // emoji-default character to the monochrome glyph U+FE0E asks for
+    let mut as_mono: BTreeMap<u32, u16> = BTreeMap::new();
 
     let characters: BTreeSet<u32> = pictures.keys().copied().flatten().copied().chain([VS16]).collect();
     let mut zero_width = BTreeSet::new();
@@ -135,31 +137,43 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, text: &BTreeMap<u32, u16>, 
             cmap.insert(c, glyph);
             continue;
         };
-        let silhouette = mask(picture, |_| true);
+        // the outline of a colour glyph is what shows where the colour tables are not read
         if text_default(c) {
             let mono = match text.get(&c) {
                 Some(&glyph) => glyph,
-                None => glyphs.push(silhouette.clone())?,
+                None => glyphs.push(picture.mono.clone())?,
             };
             cmap.insert(c, mono);
-            let colour = glyphs.push(silhouette)?;
+            let colour = glyphs.push(picture.mono.clone())?;
             coloured.push((colour, picture));
             presented.insert(c, colour);
             as_text.insert(c);
             as_emoji.insert(c, Some(colour));
         } else {
-            let colour = glyphs.push(silhouette)?;
+            let colour = glyphs.push(picture.mono.clone())?;
             cmap.insert(c, colour);
             coloured.push((colour, picture));
             as_emoji.insert(c, None);
+            if text_on_request(c) {
+                let mono = match text.get(&c) {
+                    Some(&glyph) => glyph,
+                    None => glyphs.push(picture.mono.clone())?,
+                };
+                as_mono.insert(c, mono);
+            }
         }
+    }
+    if !as_mono.is_empty() {
+        let selector = glyphs.push(blank.clone())?;
+        zero_width.insert(selector);
+        cmap.insert(VS15, selector);
     }
 
     // first glyph to (the rest, the ligature), longest first
     let mut ligatures = Ligatures::new();
     let mut longest = 0;
     for (&sequence, &picture) in pictures.iter().filter(|(s, _)| s.len() > 1) {
-        let glyph = glyphs.push(mask(picture, |_| true))?;
+        let glyph = glyphs.push(picture.mono.clone())?;
         coloured.push((glyph, picture));
         for spelling in spellings(sequence, &cmap, &presented) {
             longest = longest.max(spelling.len());
@@ -170,6 +184,10 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, text: &BTreeMap<u32, u16>, 
     for (c, &colour) in &presented {
         longest = longest.max(2);
         ligatures.entry(cmap[c]).or_default().push((vec![cmap[&VS16]], colour));
+    }
+    for (c, &mono) in &as_mono {
+        longest = longest.max(2);
+        ligatures.entry(cmap[c]).or_default().push((vec![cmap[&VS15]], mono));
     }
     for set in ligatures.values_mut() {
         set.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
@@ -239,7 +257,7 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, text: &BTreeMap<u32, u16>, 
     let tables = vec![(b"COLR", colr), (b"CPAL", cpal), (b"SVG ", svg)];
 
     Ok(Color {
-        variations: variations(&as_text, &as_emoji),
+        variations: variations(&as_text, &as_mono, &as_emoji),
         glyphs: glyphs.list,
         cmap,
         ligatures,
@@ -253,9 +271,9 @@ fn u24be(out: &mut Vec<u8>, v: u32) {
     out.extend(&v.to_be_bytes()[1..]);
 }
 
-/// cmap format 14. `as_text` characters keep their cmap glyph before U+FE0E. Before U+FE0F a
-/// character takes the given glyph, or keeps its cmap one.
-fn variations(as_text: &BTreeSet<u32>, as_emoji: &BTreeMap<u32, Option<u16>>) -> Vec<u8> {
+/// cmap format 14. Before U+FE0E `as_text` characters keep their cmap glyph and `as_mono` ones
+/// take the given one. Before U+FE0F a character takes the given glyph, or keeps its cmap one.
+fn variations(as_text: &BTreeSet<u32>, as_mono: &BTreeMap<u32, u16>, as_emoji: &BTreeMap<u32, Option<u16>>) -> Vec<u8> {
     let defaults = |list: Vec<u32>| {
         let mut out = Vec::new();
         u32be(&mut out, list.len() as u32);
@@ -265,19 +283,23 @@ fn variations(as_text: &BTreeSet<u32>, as_emoji: &BTreeMap<u32, Option<u16>>) ->
         }
         out
     };
-    let mapped: Vec<(u32, u16)> = as_emoji.iter().filter_map(|(&c, g)| Some((c, (*g)?))).collect();
-    let mut others = Vec::new();
-    if !mapped.is_empty() {
-        u32be(&mut others, mapped.len() as u32);
-        for (c, glyph) in mapped {
-            u24be(&mut others, c);
-            u16be(&mut others, glyph);
+    let mapped = |list: Vec<(u32, u16)>| {
+        let mut out = Vec::new();
+        if !list.is_empty() {
+            u32be(&mut out, list.len() as u32);
+            for (c, glyph) in list {
+                u24be(&mut out, c);
+                u16be(&mut out, glyph);
+            }
         }
-    }
+        out
+    };
+    let others = mapped(as_emoji.iter().filter_map(|(&c, g)| Some((c, (*g)?))).collect());
+    let monochrome = mapped(as_mono.iter().map(|(&c, &g)| (c, g)).collect());
     let kept: Vec<u32> = as_emoji.iter().filter(|e| e.1.is_none()).map(|e| *e.0).collect();
     let text = if as_text.is_empty() { Vec::new() } else { defaults(as_text.iter().copied().collect()) };
     let emoji = if kept.is_empty() { Vec::new() } else { defaults(kept) };
-    let selectors: Vec<(u32, Vec<u8>, Vec<u8>)> = [(VS15, text, Vec::new()), (VS16, emoji, others)]
+    let selectors: Vec<(u32, Vec<u8>, Vec<u8>)> = [(VS15, text, monochrome), (VS16, emoji, others)]
         .into_iter()
         .filter(|s| !s.1.is_empty() || !s.2.is_empty())
         .collect();

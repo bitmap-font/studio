@@ -1,6 +1,6 @@
 //! The read-only review page on localhost. Saving a source pushes an event over SSE.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 
 use crate::check::{check_base, lowest};
+use crate::emoji::{size_name, Emoji, Picture};
 use crate::engine::{Bitmap, TERMS};
 use crate::latin::{self, Set};
 use crate::project::{self, Project};
@@ -25,6 +26,8 @@ struct State {
     base: Built,
     /// last project that loaded without errors
     current: Built,
+    /// the emoji of the last sources that loaded without errors
+    emoji: Arc<Emoji>,
     diags: Vec<Diag>,
     rebuild_ms: u128,
 }
@@ -199,6 +202,33 @@ fn decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Every emoji as each variant draws it, `null` where the variant has no picture of it. A pixel is
+/// `#rrggbb`, or `null` where it is transparent; `mono` is the picture beside it, as of syllables.
+fn emoji_json(emoji: &Emoji, fonts: &[Font]) -> Value {
+    let drawn: Vec<_> = fonts.iter().map(|f| (&f.variant, emoji.scaled(f.variant.emoji, f.variant.draw.0))).collect();
+    let pixels = |p: &Picture| -> Value {
+        let row = |y| (0..p.size).map(|x| p.get(x, y).map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))).collect::<Vec<_>>();
+        json!((0..p.size).map(row).collect::<Vec<_>>())
+    };
+    let sequences: BTreeSet<&Vec<u32>> = emoji.sizes.values().flat_map(|p| p.keys()).collect();
+    sequences
+        .into_iter()
+        .map(|sequence| {
+            let text: String = sequence.iter().filter_map(|&c| char::from_u32(c)).collect();
+            let code = sequence.iter().map(|c| format!("u+{c:04x}")).collect::<Vec<_>>().join(", ");
+            let variants: Vec<Value> = drawn
+                .iter()
+                .map(|(v, pictures)| {
+                    let picture = pictures.get(sequence);
+                    let size = v.emoji.map(size_name);
+                    json!({"v": v.id, "size": size, "rows": picture.map(&pixels), "mono": picture.map(|p| rows(&p.mono))})
+                })
+                .collect();
+            json!({"text": text, "code": code, "variants": variants})
+        })
+        .collect()
+}
+
 fn api(state: &State, path: &str, query: &HashMap<String, String>) -> Option<Value> {
     let (project, fonts) = &*state.current;
     let id = query.get("v").map(String::as_str);
@@ -231,6 +261,7 @@ fn api(state: &State, path: &str, query: &HashMap<String, String>) -> Option<Val
             json!({"glyphs": glyphs, "line": hashes(latin::line(font, half, &text))})
         }
         "/api/ascii" => json!({"half": ascii(font, base, true), "proportional": ascii(font, base, false)}),
+        "/api/emoji" => json!({"emoji": emoji_json(&state.emoji, fonts)}),
         "/api/glyph" => glyph_json(project, font, base, index(query.get("c")?.chars().next()?)?),
         _ => return None,
     };
@@ -308,6 +339,7 @@ fn reload(server: &Server, dir: &Path, cache: &Cache) {
     state.diags = checked.diags;
     if let Some(result) = checked.result {
         state.current = Arc::new(result);
+        state.emoji = Arc::new(checked.emoji);
     }
     state.rebuild_ms = start.elapsed().as_millis();
     state.version += 1;
@@ -334,12 +366,14 @@ impl Review {
         let base_built: Built = Arc::new(checked.result.ok_or_else(|| failed(&format!("base {base}"), &checked.diags))?);
         let checked = crate::check::check_dir(&dir, &cache);
         // a broken working copy still opens: the page shows the error over the base glyphs
+        let emoji = Arc::new(if checked.result.is_some() { checked.emoji } else { Emoji::default() });
         let current = checked.result.map(Arc::new).unwrap_or_else(|| base_built.clone());
         let server = Arc::new(Server {
             state: RwLock::new(State {
                 version: 1,
                 base: base_built,
                 current,
+                emoji,
                 diags: checked.diags,
                 rebuild_ms: 0,
             }),

@@ -7,6 +7,7 @@ pub mod gsub;
 pub mod latin;
 pub mod overrides;
 pub mod project;
+pub mod raster;
 pub mod review;
 pub mod source;
 pub mod ticks;

@@ -6,7 +6,8 @@ mod common;
 use std::collections::BTreeMap;
 
 use bitkodi::check::check_dir;
-use bitkodi::emoji::{parse_name, Picture, Sequence};
+use bitkodi::emoji::{parse_label, Picture, Sequence};
+use bitkodi::engine::Bitmap;
 use bitkodi::latin::{characters, Art, Set, LETTER_LIGATURES, SYMBOL_LIGATURES};
 use bitkodi::typeset::Font;
 use common::{copy_project, run, source_project, Temp};
@@ -120,6 +121,27 @@ impl Drop for Built {
     }
 }
 
+/// `31-fe0f-20e3` as the code points an emoji source names.
+fn sequence(name: &str) -> Sequence {
+    let label: Vec<String> = name.split('-').map(|c| format!("u+{c}")).collect();
+    parse_label(&label.join(", ")).unwrap().0
+}
+
+/// A filled 14x14 emoji.
+fn square() -> Picture {
+    let mut mono = Bitmap::new(14, 14);
+    for i in 0..196 {
+        mono.set(i % 14, i / 14);
+    }
+    Picture {
+        file: String::new(),
+        line: 1,
+        size: 14,
+        pixels: vec![Some([1, 2, 3]); 196],
+        mono,
+    }
+}
+
 fn drawn(art: &Art) -> Vec<(i32, i32)> {
     let b = &art.bitmap;
     (0..b.height())
@@ -202,16 +224,7 @@ fn a_symbol_ligature_shows_its_drawing_among_other_text() {
 #[test]
 fn ligatures_apply_in_a_run_of_hangul_script_and_go_off_with_the_features() {
     let font = fonts().pop().unwrap();
-    let pictures: BTreeMap<Sequence, Picture> = ["1f1f0", "1f1f7", "1f1f0-1f1f7"]
-        .map(|name| {
-            let picture = Picture {
-                file: String::new(),
-                size: 14,
-                pixels: vec![Some([1, 2, 3]); 196],
-            };
-            (parse_name(name).unwrap(), picture)
-        })
-        .into();
+    let pictures: BTreeMap<Sequence, Picture> = ["1f1f0", "1f1f7", "1f1f0-1f1f7"].map(|name| (sequence(name), square())).into();
     for half in [true, false] {
         let built = Built::new(&font, half, &pictures);
         for line in ["가 != 나", "가->", "가 === 나"] {
@@ -295,14 +308,7 @@ fn digits_and_signs_stay_text_next_to_keycaps() {
         .chars()
         .map(|c| format!("{:x}-fe0f-20e3", c as u32))
         .chain(["20e3".to_string()])
-        .map(|name| {
-            let picture = Picture {
-                file: String::new(),
-                size: 14,
-                pixels: vec![Some([1, 2, 3]); 196],
-            };
-            (parse_name(&name).unwrap(), picture)
-        })
+        .map(|name| (sequence(&name), square()))
         .collect();
     let font = fonts().pop().unwrap();
     let coloured = |built: &Built, glyph: u32| unsafe { hb_ot_color_glyph_get_layers(built.hb_face, glyph, 0, std::ptr::null_mut(), std::ptr::null_mut()) > 0 };
