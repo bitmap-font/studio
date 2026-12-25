@@ -169,19 +169,45 @@ fn cells(shape: &Shape, at: impl Fn(Point) -> Cell, side: usize) -> BTreeSet<Cel
     out
 }
 
-/// Paints the masks in order, without the one at `skip`.
-fn paint(shapes: &[Shape], masks: &[Vec<bool>], length: usize, skip: Option<usize>) -> Pixels {
+/// Paints the masks in order, without those at `skip`.
+fn paint(shapes: &[Shape], masks: &[Vec<bool>], length: usize, skip: &[usize]) -> Pixels {
     let mut pixels = vec![None; length];
     for (i, (shape, mask)) in shapes.iter().zip(masks).enumerate() {
-        if Some(i) != skip {
+        if !skip.contains(&i) {
             pixels.iter_mut().zip(mask).filter(|p| *p.1).for_each(|p| *p.0 = Some(shape.colour));
         }
     }
     pixels
 }
 
+/// The points a geometry is written with: path points, or the corners of an ellipse's box.
+fn corners(geometry: &Geometry) -> Vec<Point> {
+    match geometry {
+        Geometry::Path(runs) => runs.concat(),
+        &Geometry::Ellipse(a, b) => vec![a, b],
+    }
+}
+
+/// Least and greatest coordinates.
+fn bounds(geometry: &Geometry) -> (Point, Point) {
+    let start = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
+    corners(geometry)
+        .into_iter()
+        .fold(start, |(low, high), p| ((low.0.min(p.0), low.1.min(p.1)), (high.0.max(p.0), high.1.max(p.1))))
+}
+
+/// For each shape, the earlier ones of its colour that cover exactly what it covers: the drawing
+/// shows the same with them or without, so they neither hide it nor stand in for it.
+fn copies(canvas: Point, shapes: &[Shape]) -> Vec<Vec<usize>> {
+    let near = canvas.0.max(canvas.1) * 1e-6;
+    let within = |a: &Shape, b: &Shape| samples(a, near).into_iter().all(|p| covers(b, p, near));
+    // only shapes with one bounding box can cover the same, which spares sampling all other pairs
+    let same = |a: &Shape, b: &Shape| a.colour == b.colour && bounds(&a.geometry) == bounds(&b.geometry) && within(a, b) && within(b, a);
+    (0..shapes.len()).map(|i| (0..i).filter(|&j| same(&shapes[j], &shapes[i])).collect()).collect()
+}
+
 /// The `size`×`size` picture of the shapes, and the indexes of those it does not show: taking one
-/// of them away leaves the same picture.
+/// of them away, with its copies underneath, leaves the same picture.
 pub fn render(canvas: Point, shapes: &[Shape], size: usize) -> (Pixels, Vec<usize>) {
     // an even picture has no middle line: draw one short and double the middle row and column
     let side = size - (1 - size % 2);
@@ -190,12 +216,6 @@ pub fn render(canvas: Point, shapes: &[Shape], size: usize) -> (Pixels, Vec<usiz
         std::cmp::Ordering::Less => line..=line,
         std::cmp::Ordering::Equal => line..=line + size - side,
         std::cmp::Ordering::Greater => line + size - side..=line + size - side,
-    };
-    let corners = |g: &Geometry| -> Vec<Point> {
-        match g {
-            Geometry::Path(runs) => runs.concat(),
-            &Geometry::Ellipse(a, b) => vec![a, b],
-        }
     };
     let points: Vec<Point> = shapes.iter().flat_map(|s| corners(&s.geometry)).collect();
     let xs = place(&points.iter().map(|p| key(p.0)).collect(), key(canvas.0), side);
@@ -215,8 +235,13 @@ pub fn render(canvas: Point, shapes: &[Shape], size: usize) -> (Pixels, Vec<usiz
             mask
         })
         .collect();
-    let pixels = paint(shapes, &masks, size * size, None);
-    let hidden = (0..shapes.len()).filter(|&i| paint(shapes, &masks, size * size, Some(i)) == pixels).collect();
+    let pixels = paint(shapes, &masks, size * size, &[]);
+    let hidden = copies(canvas, shapes)
+        .into_iter()
+        .enumerate()
+        .filter(|(i, copies)| paint(shapes, &masks, size * size, &[copies.as_slice(), &[*i]].concat()) == pixels)
+        .map(|(i, _)| i)
+        .collect();
     (pixels, hidden)
 }
 
@@ -298,10 +323,11 @@ fn samples(shape: &Shape, near: f64) -> Vec<Point> {
 /// what lies under them there has another colour.
 pub fn shown(canvas: Point, shapes: &[Shape]) -> Vec<usize> {
     let near = canvas.0.max(canvas.1) * 1e-6;
+    let copies = copies(canvas, shapes);
     (0..shapes.len())
         .filter(|&i| {
             samples(&shapes[i], near).into_iter().any(|p| {
-                let under = shapes[..i].iter().rfind(|s| covers(s, p, near));
+                let under = (0..i).rev().find(|j| !copies[i].contains(j) && covers(&shapes[*j], p, near)).map(|j| &shapes[j]);
                 !shapes[i + 1..].iter().any(|s| covers(s, p, near)) && under.is_none_or(|u| u.colour != shapes[i].colour)
             })
         })

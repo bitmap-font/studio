@@ -727,3 +727,38 @@ fn a_canvas_is_bounded_and_declared_once() {
     assert_eq!(twice, ["emoji/a.yaff:4: error: color.canvas is declared twice"]);
     assert_eq!(said(&drawn("1000 1000", &["Y line path d=\"M0 0 L1000 1000\""])), [""; 0]);
 }
+
+/// Each copy of a shape hides behind the other, but the drawing shows the dot, so losing it is told:
+/// however the second copy is written, and once.
+#[test]
+fn a_lost_shape_written_twice_is_still_named() {
+    let block = |x: f64, y: f64, x1: f64, y1: f64| format!("Y fill path d=\"M{x} {y} H{x1} V{y1} H{x} Z\"");
+    let under = "K fill path d=\"M0 0 H16 V16 H0 Z\"";
+    let dot = "Y fill path d=\"M7 7 H8 V8 H7 Z\"";
+    let again = "Y fill path d=\"M8 8 H7 V7 H8 Z\"";
+    let (cover, corner) = (block(8.5, 6.0, 10.0, 9.0).replacen('Y', "K", 1), block(2.0, 2.0, 4.0, 4.0));
+    let file = |dots: &[&str]| {
+        let shapes: Vec<&str> = [under].into_iter().chain(dots.iter().copied()).chain([cover.as_str(), corner.as_str()]).collect();
+        said(&drawn("16 16", &shapes).replace("Y #ffcc33", "Y #ffcc33\n    K #332200"))
+    };
+    let lost = |line: usize| vec![format!("emoji/a.yaff:{line}: warning: this shape does not show at 7x7; change it or draw a `@7x7` bitmap")];
+    assert_eq!(file(&[dot]), lost(10));
+    assert_eq!(file(&[dot, dot]), lost(11));
+    assert_eq!(file(&[dot, again]), lost(11));
+}
+
+/// A dot shown twice is not a lost shape.
+#[test]
+fn a_shape_written_twice_that_shows_is_not_named() {
+    let dot = "Y fill path d=\"M7 7 H9 V9 H7 Z\"";
+    assert_eq!(said(&drawn("16 16", &[dot, dot])), [""; 0]);
+}
+
+/// A lone `M` would be dropped without a word.
+#[test]
+fn a_part_of_a_path_that_draws_nothing_is_refused() {
+    for path in ["M0 0 H16 V16 Z M5 5", "M5 5 M0 0 H16", "M0 0 H16 M3 3 L3 3"] {
+        let got = said(&drawn("16 16", &[&format!("Y fill path d=\"{path}\"")]));
+        assert!(got[0].starts_with("emoji/a.yaff:8: error: ") && got[0].contains("draws nothing"), "{path}: {got:?}");
+    }
+}

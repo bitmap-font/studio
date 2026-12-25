@@ -406,7 +406,11 @@ fn shape(header: &Header, canvas: (f64, f64), number: usize, text: &str) -> Resu
     };
     let rest = rest.trim_start();
     let geometry = if let Some(attrs) = rest.strip_prefix("path ") {
-        Geometry::Path(source::path(attrs, &mut point)?)
+        let runs = source::path(attrs, &mut point)?;
+        if let Some(lone) = runs.iter().find(|r| r.len() < 2) {
+            return Err(format!("`M{} {}` draws nothing", lone[0].0, lone[0].1));
+        }
+        Geometry::Path(runs)
     } else if let Some(attrs) = rest.strip_prefix("ellipse ") {
         let (a, b) = source::ellipse(attrs, &mut point)?;
         Geometry::Ellipse(a, b)

@@ -114,7 +114,8 @@ impl Shape {
     }
 }
 
-/// The `d="..."` of a path: one list of points for each run of lines, without zero-length steps.
+/// The `d="..."` of a path: one list of points for each `M`, without zero-length steps. A list of one
+/// point draws nothing; a path of only those is refused.
 /// `point` accepts or refuses every coordinate pair.
 pub fn path(attrs: &str, point: &mut impl FnMut(f64, f64) -> Result<Point, String>) -> Result<Vec<Vec<Point>>, String> {
     let d = attrs.trim().strip_prefix("d=\"").and_then(|v| v.strip_suffix('"')).ok_or("path must be `path d=\"...\"`")?;
@@ -163,8 +164,7 @@ pub fn path(attrs: &str, point: &mut impl FnMut(f64, f64) -> Result<Point, Strin
         }
         at = Some(to);
     }
-    runs.retain(|r| r.len() > 1);
-    if runs.is_empty() {
+    if runs.iter().all(|r| r.len() < 2) {
         return Err("path draws nothing".into());
     }
     Ok(runs)
