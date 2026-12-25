@@ -376,6 +376,11 @@ impl Header {
     }
 }
 
+/// Whether `v` has at most 3 decimals: the rasteriser compares coordinates in thousandths.
+fn thousandths(v: f64) -> bool {
+    (v * 1000.0 - (v * 1000.0).round()).abs() < 1e-6
+}
+
 /// One `colour fill|line path|ellipse ...` line.
 fn shape(header: &Header, canvas: (f64, f64), number: usize, text: &str) -> Result<Shape, String> {
     let form = "a shape is `COLOUR fill|line path d=\"...\"` or `COLOUR fill|line ellipse cx= cy= rx= ry=`";
@@ -393,6 +398,9 @@ fn shape(header: &Header, canvas: (f64, f64), number: usize, text: &str) -> Resu
     let mut point = |x: f64, y: f64| -> Result<Point, String> {
         if !(0.0..=width).contains(&x) || !(0.0..=height).contains(&y) {
             return Err(format!("point ({x}, {y}) is outside the {width}x{height} canvas"));
+        }
+        if !thousandths(x) || !thousandths(y) {
+            return Err(format!("point ({x}, {y}) has more than 3 decimals"));
         }
         Ok((x, y))
     };

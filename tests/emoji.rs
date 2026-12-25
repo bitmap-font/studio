@@ -680,3 +680,30 @@ fn noncharacters_are_not_emoji_names() {
     }
     assert!(bitkodi::emoji::parse_label("u+fffd").is_ok());
 }
+
+/// What loading a single source file with this text says.
+fn said(text: &str) -> Vec<String> {
+    let temp = Temp::new("said");
+    write_source(&temp.0, "a.yaff", text);
+    bitkodi::emoji::load(&temp.0, "").1.iter().map(ToString::to_string).collect()
+}
+
+/// A file of one emoji with these shapes; the first shape is on line 8.
+fn drawn(canvas: &str, shapes: &[&str]) -> String {
+    let shapes: String = shapes.iter().map(|s| format!("        {s}\n")).collect();
+    format!("color.palette:\n    Y #ffcc33\ncolor.canvas: {canvas}\nu+1f600:\n    -\n\n    color.shapes:\n{shapes}")
+}
+
+/// Coordinates are compared in thousandths: a finer one could round one way and its mirror image the
+/// other, so it is refused.
+#[test]
+fn a_coordinate_finer_than_a_thousandth_is_refused() {
+    let oval = |top: f64, bottom: f64| {
+        let shape = format!("Y fill ellipse cx=7.24 cy={} rx=2.3614 ry={}", (top + bottom) / 2.0, (bottom - top) / 2.0);
+        said(&drawn("16 16", &[&shape]))
+    };
+    for got in [oval(1.0712, 4.6665), oval(11.3335, 14.9288)] {
+        assert!(got[0].starts_with("emoji/a.yaff:8: error: ") && got[0].contains("more than 3 decimals"), "{got:?}");
+    }
+    assert_eq!(said(&drawn("16 16", &["Y fill ellipse cx=7.24 cy=2.869 rx=2.361 ry=1.797"])), [""; 0]);
+}
