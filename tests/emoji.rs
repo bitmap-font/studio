@@ -927,3 +927,43 @@ fn what_monochrome_loses_is_a_warning() {
     let told: Vec<String> = bitkodi::emoji::load(&temp.0, "").1.iter().map(ToString::to_string).collect();
     assert!(told.iter().all(|d| !d.contains("monochrome 7x7")), "{told:?}");
 }
+
+/// U+FE0E after an emoji that the Unicode list gives a text style gets a glyph without colour; after
+/// one the list does not have, and everywhere else, the colour stays.
+#[test]
+fn fe0e_asks_a_listed_emoji_for_its_monochrome_glyph() {
+    let temp = Temp::new("vs15");
+    copy_project(&temp.0);
+    // U+2B50 is in emoji-variation-sequences.txt, U+1F600 is not
+    let text = "color.palette:\n    Y #ffcc33\ncolor.canvas: 6 6\nu+2b50:\nu+1f600:\n    -\n\n    color.shapes:\n        Y fill path d=\"M0 0 H6 V6 H0 Z\"\n";
+    write_source(&temp.0, "a.yaff", text);
+    let out = Temp::new("vs15-out");
+    let result = run(&["build", temp.0.to_str().unwrap(), "--out", out.0.to_str().unwrap()]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let library = freetype::Library::init().unwrap();
+    for (variant, side, cell) in [("8", 7, 8), ("8x2", 14, 16), ("16", 14, 16)] {
+        let file = std::fs::read(out.0.join(format!("Bitkodi-{variant}.ttf"))).unwrap();
+        let face = library.new_memory_face(file.clone(), 0).unwrap();
+        face.set_pixel_sizes(0, cell).unwrap();
+        let shaper = Shaper::new(file);
+        let colour = shaper.glyph("\u{2B50}");
+        assert_eq!(shaper.glyph("\u{2B50}\u{FE0F}"), colour);
+        let mono = shaper.glyph("\u{2B50}\u{FE0E}");
+        assert_ne!(mono, colour, "{variant}");
+        assert_eq!(shaper.svg(mono), "", "{variant}");
+        // the square outline, one lattice line wide
+        let ring = |x: usize, y: usize| {
+            let factor = side / 7;
+            let line = |v: usize| v < factor || v >= side - factor;
+            (line(x) || line(y)).then_some([0; 3])
+        };
+        let want: Image = (0..side).map(|y| (0..side).map(|x| ring(x, y)).collect()).collect();
+        if variant != "16" {
+            assert_eq!(freetype_image(&face, mono, side), want, "{variant}");
+        }
+        assert!(freetype_image(&face, colour, side).iter().flatten().all(|&p| p == Some([255, 204, 51])), "{variant}");
+        let face_glyph = shaper.shape("\u{1F600}")[0].0;
+        assert_eq!(shaper.shape("\u{1F600}\u{FE0E}")[0].0, face_glyph, "{variant}: not in the list");
+        assert!(!shaper.svg(face_glyph).is_empty());
+    }
+}
