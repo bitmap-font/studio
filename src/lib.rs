@@ -6,5 +6,6 @@ pub mod overrides;
 pub mod project;
 pub mod review;
 pub mod source;
+pub mod ticks;
 pub mod ttf;
 pub mod typeset;

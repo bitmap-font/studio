@@ -13,6 +13,7 @@ use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, COUNTER, DI
 use crate::overrides::Target;
 use crate::project::{Jamo, Project, Variant, CODAS, ONSETS, VOWELS};
 use crate::source::{Diag, Edge, Side, Stroke};
+use crate::ticks;
 
 const KEEP: usize = 6;
 /// frame penalty per row of height difference between onset and coda
@@ -686,8 +687,18 @@ fn crowded(apart: u32) -> f64 {
 /// move away themselves). It may not bring within `NEAR` two syllables that the cheapest keeps
 /// plainly apart, more than twice as far: one pair pulled apart is no reason to push another
 /// together.
-fn told_apart(pieces: &mut Pieces, key: VowelCoda, stages: [Option<char>; 3], ranked: &[Ranked], syllables: (&HashMap<VowelCoda, Row>, &Chosen)) -> Ranked {
-    let mut best = ranked[0];
+///
+/// Only frames that `admit` passes take part; `None` if it passes none.
+fn told_apart(
+    pieces: &mut Pieces,
+    key: VowelCoda,
+    stages: [Option<char>; 3],
+    ranked: &[Ranked],
+    syllables: (&HashMap<VowelCoda, Row>, &Chosen),
+    mut admit: impl FnMut(&mut Pieces, Frame) -> bool,
+) -> Option<Ranked> {
+    let first = ranked.iter().position(|r| admit(pieces, r.0))?;
+    let mut best = ranked[first];
     let mut base = Vec::new();
     let mut paid = 0.0;
     let _ = distances(pieces, key, stages, best.0, syllables, |d, fixed| {
@@ -698,10 +709,13 @@ fn told_apart(pieces: &mut Pieces, key: VowelCoda, stages: [Option<char>; 3], ra
         ControlFlow::Continue(())
     });
     best.2 += paid;
-    for &(frame, penalty, total) in &ranked[1..] {
+    for &(frame, penalty, total) in &ranked[first + 1..] {
         // the penalty only adds, so no frame dearer than the best so far can win
         if total >= best.2 {
             break;
+        }
+        if !admit(pieces, frame) {
+            continue;
         }
         let (mut with, mut at) = (total, 0);
         let kept = distances(pieces, key, stages, frame, syllables, |d, fixed| {
@@ -717,7 +731,42 @@ fn told_apart(pieces: &mut Pieces, key: VowelCoda, stages: [Option<char>; 3], ra
             best = (frame, penalty, with);
         }
     }
-    best
+    Some(best)
+}
+
+/// Whether every side stroke of the vowel shows in all 19 syllables of this frame.
+fn side_strokes_show(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame) -> bool {
+    ONSETS.iter().all(|&onset| {
+        let project = pieces.project;
+        // a part without room has no strokes to judge, and has paid for itself in the frame's cost
+        compose(pieces, onset, stages, frame).map_or(true, |c| {
+            c.parts
+                .iter()
+                .filter(|(_, p)| p.form == Form::Vowel)
+                .all(|(r, p)| ticks::shortest(project, p.jamo, *r, &c.bitmap).is_none_or(|n| n >= ticks::LEAST))
+        })
+    })
+}
+
+/// Whether a frame may replace one whose side strokes do not show: they show in it, it draws every
+/// syllable, hides no stroke, fills no part of several strokes and repeats no picture, neither
+/// among its own nor of the `others`.
+fn may_show_side_strokes(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame, others: &HashSet<Vec<u32>>) -> bool {
+    if !side_strokes_show(pieces, stages, frame) {
+        return false;
+    }
+    let project = pieces.project;
+    let mut own = HashSet::new();
+    ONSETS.iter().all(|&onset| {
+        let Ok(c) = compose(pieces, onset, stages, frame) else { return false };
+        let lost = c.parts.iter().any(|(_, p)| p.replaced.is_none() && p.candidates[0].invisible > 0);
+        let solid = c.parts.iter().any(|(r, p)| {
+            let halves = project.cluster.get(&p.jamo).map_or(vec![p.jamo], |h| vec![h.0, h.1]);
+            let strokes: usize = halves.iter().map(|j| project.jamo[&j.to_string()].shape.strokes.len()).sum();
+            strokes > 1 && (r.y..r.y + r.h).all(|y| (r.x..r.x + r.w).all(|x| c.bitmap.get(x, y)))
+        });
+        !lost && !solid && !others.contains(&c.bitmap.rows) && own.insert(c.bitmap.rows)
+    })
 }
 
 type Chosen = HashMap<VowelCoda, Arc<FrameChoice>>;
@@ -822,8 +871,42 @@ pub fn syllables() -> impl Iterator<Item = char> {
     '가'..='힣'
 }
 
+/// A side stroke that does not show is not weighed against anything: where the frame chosen has
+/// one, the best of the frames that show them all takes its place, and it stays if there is none.
+/// This comes after every choice is made, so no other frame moves.
+fn show_side_strokes(pieces: &mut Pieces, keys: &[Key], drawn: &mut HashMap<VowelCoda, Row>, chosen: &mut Chosen) {
+    for (key, stages, ranked) in keys {
+        if side_strokes_show(pieces, *stages, chosen[key].frame) {
+            continue;
+        }
+        let others: HashSet<Vec<u32>> = drawn
+            .iter()
+            .filter(|(k, _)| *k != key)
+            .flat_map(|(_, row)| row.iter().flatten().map(|b| b.rows.clone()))
+            .collect();
+        let admit = |pieces: &mut Pieces, frame| may_show_side_strokes(pieces, *stages, frame, &others);
+        let Some((frame, penalty, total)) = told_apart(pieces, *key, *stages, ranked, (drawn, chosen), admit) else {
+            continue;
+        };
+        drawn.insert(*key, row(pieces, *stages, frame));
+        let rest = ranked.iter().filter(|r| r.0 != frame).take(4).map(|r| (r.0, r.2)).collect();
+        chosen.insert(
+            *key,
+            Arc::new(FrameChoice {
+                frame,
+                penalty,
+                total,
+                others: rest,
+            }),
+        );
+    }
+}
+
+/// A vowel and coda with their parts and every frame for them.
+type Key = (VowelCoda, [Option<char>; 3], Vec<Ranked>);
+
 /// One frame per vowel and coda: the cheapest for all onsets, and with a thick pen the best told
-/// apart (see [`told_apart`]). `Err` is a syllable no frame has boxes for.
+/// apart (see [`told_apart`]) among those showing its side strokes (see [`show_side_strokes`]). `Err` is a syllable no frame has boxes for.
 fn choose_frames(pieces: &mut Pieces) -> Result<Chosen, char> {
     let project = pieces.project;
     let mut keys = Vec::new();
@@ -848,7 +931,7 @@ fn choose_frames(pieces: &mut Pieces) -> Result<Chosen, char> {
     let mut chosen = Chosen::new();
     for (key, stages, ranked) in &keys {
         let (frame, penalty, total) = if thick {
-            told_apart(pieces, *key, *stages, ranked, (&drawn, &chosen))
+            told_apart(pieces, *key, *stages, ranked, (&drawn, &chosen), |_, _| true).expect("every frame takes part")
         } else {
             ranked[0]
         };
@@ -857,6 +940,9 @@ fn choose_frames(pieces: &mut Pieces) -> Result<Chosen, char> {
         }
         let others = ranked.iter().filter(|r| r.0 != frame).take(4).map(|r| (r.0, r.2)).collect();
         chosen.insert(*key, Arc::new(FrameChoice { frame, penalty, total, others }));
+    }
+    if thick {
+        show_side_strokes(pieces, &keys, &mut drawn, &mut chosen);
     }
     Ok(chosen)
 }
