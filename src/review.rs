@@ -159,7 +159,7 @@ fn decode(s: &str) -> Option<String> {
 }
 
 /// Every emoji as each variant draws it, `null` where the variant has no picture of it. A pixel is
-/// `#rrggbb`, or `null` where it is transparent.
+/// `#rrggbb`, or `null` where it is transparent; `mono` is the picture beside it, as of syllables.
 fn emoji_json(emoji: &Emoji, fonts: &[Font]) -> Value {
     let drawn: Vec<_> = fonts.iter().map(|f| (&f.variant, emoji.scaled(f.variant.emoji, f.variant.draw.0))).collect();
     let pixels = |p: &Picture| -> Value {
@@ -177,7 +177,7 @@ fn emoji_json(emoji: &Emoji, fonts: &[Font]) -> Value {
                 .map(|(v, pictures)| {
                     let picture = pictures.get(sequence);
                     let size = v.emoji.map(size_name);
-                    json!({"v": v.id, "size": size, "rows": picture.map(&pixels)})
+                    json!({"v": v.id, "size": size, "rows": picture.map(&pixels), "mono": picture.map(|p| rows(&p.mono))})
                 })
                 .collect();
             json!({"text": text, "code": code, "variants": variants})

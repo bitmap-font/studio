@@ -201,9 +201,20 @@ fn saving_an_emoji_source_reaches_a_connected_page() {
     let sides: Vec<_> = variants.iter().map(|v| (v["v"].as_str().unwrap(), v["rows"].as_array().unwrap().len())).collect();
     assert_eq!(sides, [("8", 7), ("8x2", 14), ("16", 14)]);
     assert!(variants[0]["rows"][0][0].is_null(), "outside the disc is transparent");
+    // beside each, the monochrome picture: the ring of the disc, its middle empty
+    for (variant, side) in variants.iter().zip([7, 14, 14]) {
+        let mono = variant["mono"].as_array().unwrap();
+        assert_eq!(mono.len(), side);
+        assert_eq!(mono[side / 2].as_str().unwrap().as_bytes()[..1], *b"#", "{variant}");
+        assert_eq!(mono[side / 2].as_str().unwrap().as_bytes()[side / 2], b'.', "{variant}");
+    }
 
     std::fs::write(&source, text("#3366ff")).unwrap();
     let good = until(&|o| o["emoji"][0]["variants"][0]["rows"][3][3] == "#3366ff");
+
+    // a monochrome bitmap saved beside it reaches the page too, and leaves the colour
+    std::fs::write(temp.0.join("emoji/b.yaff"), format!("u+1f600@7x7.mono:\n{}", "    @@@@@@@\n".repeat(7))).unwrap();
+    let good = until(&|o| o["emoji"][0]["variants"][0]["mono"][3] == "#######" && o["emoji"][0]["variants"][0]["rows"] == good["emoji"][0]["variants"][0]["rows"]);
 
     std::fs::write(&source, text("#3366ff") + "        Q fill ellipse cx=8 cy=8 rx=8 ry=8\n").unwrap();
     let broken = until(&|o| !o["diags"].as_array().unwrap().is_empty());
