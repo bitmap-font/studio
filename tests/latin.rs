@@ -252,6 +252,20 @@ fn letter_ligatures_are_proportional_only_and_carry_carets() {
     });
 }
 
+/// Operators that mean different things look different once shaped, `<=` and an arrow included.
+#[test]
+fn operators_stay_told_apart_once_shaped() {
+    every(|name, _, _, _, built| {
+        let texts = ["=", "==", "===", "!=", "!==", "-", "--", "->", "-->", "=>", "<=", ">=", "<-", "<->", ":", "::", ":="];
+        let drawn: Vec<_> = texts.iter().map(|t| built.render(&built.shape(t, true)).0).collect();
+        for (i, a) in drawn.iter().enumerate() {
+            for (j, b) in drawn.iter().enumerate().skip(i + 1) {
+                assert_ne!(a, b, "{name}: {} and {}", texts[i], texts[j]);
+            }
+        }
+    });
+}
+
 /// Longer runs, and operators that only contain a ligature, stay as typed.
 const PLAIN: [&str; 28] = [
     "=====", "=====>", "<=====", "-----", "----->", "<-----", ">>>>", "<<<<", "/////", "::::", ":::", "....", "=>>", "<<=", "==>", "<==", "!===", "<!---", "-->>", "<<->>", "<->>",

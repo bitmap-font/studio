@@ -1,11 +1,13 @@
 //! Prints syllables of every variant side by side.
 //! `cargo run --release --example show -- [TEXT | --lowest | --why TEXT]`
+//! A TEXT with ASCII in it is set as a line, in half width and in proportional width.
 //! `--why` lists, for every part, the frame and the candidates that lost and by which penalties.
 
 use std::path::Path;
 
 use bitkodi::check::{check_dir, lowest};
 use bitkodi::engine::TERMS;
+use bitkodi::latin::line;
 
 fn main() {
     let text = std::env::args().nth(1).unwrap_or_else(|| "를각한글뷁쀍괜의없읽홍춤".into());
@@ -26,6 +28,15 @@ fn main() {
                         println!("   {:5.1} {}  [{}]", k.cost, k.bitmap.text().trim_end().replace('\n', "/"), terms.join(", "));
                     }
                 }
+            }
+        }
+        return;
+    }
+    if text != "--lowest" && text.chars().any(|c| (' '..='~').contains(&c)) {
+        for font in &fonts {
+            for (width, half) in [("half", true), ("proportional", false)] {
+                println!("== {} {width}", font.variant.id);
+                println!("{}\n", line(font, half, &text).join("\n"));
             }
         }
         return;

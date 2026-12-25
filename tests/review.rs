@@ -164,3 +164,38 @@ fn saving_reaches_a_connected_page() {
     let first = &state["changed"][0];
     assert_ne!(first["before"], first["after"]);
 }
+
+/// The page gets both widths, each ligature beside its characters typed apart, and a saved ASCII
+/// source reaches the width it draws and no other.
+#[test]
+fn both_widths_and_the_ligatures_are_shown_and_follow_a_save() {
+    let temp = committed_project();
+    let review = Review::open(&temp.0, "HEAD").unwrap();
+    let get = |target: &str| review.get(target).unwrap();
+    let ascii = get("/api/ascii?v=8");
+    for (width, ligatures) in [("half", 21), ("proportional", 26)] {
+        assert_eq!(ascii[width]["characters"].as_array().unwrap().len(), 95);
+        let list = ascii[width]["ligatures"].as_array().unwrap();
+        assert_eq!(list.len(), ligatures, "{width}");
+        assert!(list.iter().all(|l| l["apart"] != l["after"] && l["before"] == l["after"]), "{width}");
+    }
+
+    // the mixed line is as wide as its characters are in the width asked for
+    let line = |width: &str| get(&format!("/api/text?v=8&w={width}&t=%EA%B0%80i"))["line"][0].as_str().unwrap().len();
+    assert_eq!((line("half"), line("proportional")), (8 + 4, 8 + 2));
+
+    let file = temp.0.join("latin/8/proportional.yaff");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replacen("'.':\n    .\n    .\n", "'.':\n    @\n    .\n", 1)).unwrap();
+    review.reload();
+    let changed = |width: &str| {
+        let ascii = get("/api/ascii?v=8");
+        let list = ascii[width]["characters"].as_array().unwrap();
+        list.iter()
+            .filter(|c| c["before"] != c["after"])
+            .map(|c| c["c"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(changed("proportional"), ["."]);
+    assert!(changed("half").is_empty());
+}

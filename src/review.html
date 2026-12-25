@@ -24,7 +24,9 @@
     <label><input type="radio" name="view" value="changed" checked> 바뀐 음절</label>
     <label><input type="radio" name="view" value="low"> 점수 낮은 순</label>
     <label><input type="radio" name="view" value="text"> 문장</label>
-    <input id="text" placeholder="비교할 문장" value="다람쥐 헌 쳇바퀴에 타고파" size="30">
+    <input id="text" placeholder="비교할 문장" value="다람쥐 헌 쳇바퀴에 타고파 Aa 123" size="30">
+    <select id="width"><option value="half">반각</option><option value="proportional">비례폭</option></select>
+    <label><input type="radio" name="view" value="ascii"> ASCII</label>
     <span id="status"></span>
   </header>
   <div id="errors"></div>
@@ -59,8 +61,11 @@ function cell(glyph) {
   const differs = glyph.before.join() !== glyph.after.join();
   const b = el("button", undefined, differs ? "cell changed" : "cell");
   if (differs) b.append(draw(glyph.before, 4), "→");
-  b.append(draw(glyph.after, 4), el("div", `${glyph.c} ${glyph.score.toFixed(1)}`));
-  b.onclick = () => { selected = glyph.c; show(); };
+  const scored = glyph.score !== undefined;
+  b.append(draw(glyph.after, 4));
+  if (glyph.apart) b.append(" / ", draw(glyph.apart, 4));
+  b.append(el("div", scored ? `${glyph.c} ${glyph.score.toFixed(1)}` : glyph.c));
+  if (scored) b.onclick = () => { selected = glyph.c; show(); };
   return b;
 }
 
@@ -82,8 +87,21 @@ async function refresh() {
   diagnostics(state.diags);
   let glyphs = state.changed;
   if (view === "low") glyphs = (await get("/api/low")).glyphs;
-  if (view === "text") glyphs = (await get("/api/text", { t: $("text").value })).glyphs;
-  $("list").replaceChildren(...glyphs.map(cell));
+  let shown = null;
+  if (view === "text") {
+    const text = await get("/api/text", { t: $("text").value, w: $("width").value });
+    shown = [el("div"), ...text.glyphs.map(cell)];
+    shown[0].style.flexBasis = "100%";
+    if (text.line[0]) shown[0].append(draw(text.line, 4));
+  }
+  if (view === "ascii") {
+    const ascii = await get("/api/ascii");
+    shown = [["반각", ascii.half], ["비례폭", ascii.proportional]].flatMap(([name, set]) => {
+      const heading = (title) => { const h = el("h3", `${name} ${title}`); h.style.flexBasis = "100%"; return h; };
+      return [heading("95자"), ...set.characters.map(cell), heading("합자 / 따로 쓴 모양"), ...set.ligatures.map(cell)];
+    });
+  }
+  $("list").replaceChildren(...(shown ?? glyphs.map(cell)));
   $("status").textContent = `#${state.version} · 바뀐 음절 ${state.changedTotal}` + (state.changedTotal > 300 ? " (300개 표시)" : "") + ` · 다시 만들기 ${state.rebuildMs}ms`;
   if (selected) await show();
 }

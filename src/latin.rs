@@ -12,6 +12,7 @@ use crate::engine::Bitmap;
 use crate::overrides::blocks;
 use crate::project::{Files, Variant};
 use crate::source::Diag;
+use crate::typeset::Font;
 
 /// Every printable character of ASCII, the space included.
 pub fn characters() -> impl Iterator<Item = char> + Clone {
@@ -103,6 +104,35 @@ impl Set {
 pub struct Latin {
     pub half: Set,
     pub proportional: Set,
+}
+
+/// The picture of `art` with the blank columns up to its advance, as `@` and `.`.
+pub fn picture_rows(set: &Set, art: &Art) -> Vec<String> {
+    let b = &art.bitmap;
+    let row = |y| (0..set.advance(art)).map(|x| if x < b.width && b.get(x, y) { '@' } else { '.' }).collect();
+    (0..b.height()).map(row).collect()
+}
+
+/// Syllables and ASCII side by side as the font sets them, without ligatures. Any other character
+/// has no drawing here and is left out.
+pub fn line(font: &Font, half: bool, text: &str) -> Vec<String> {
+    let set = if half { &font.latin.half } else { &font.latin.proportional };
+    let mut rows = vec![String::new(); font.variant.draw.1];
+    for c in text.chars() {
+        let glyph = if (' '..='~').contains(&c) {
+            picture_rows(set, set.get(c))
+        } else if ('가'..='힣').contains(&c) {
+            let gap = ".".repeat(font.variant.cell.0 - font.variant.draw.0);
+            let text = font.glyphs[c as usize - 0xAC00].bitmap.text();
+            text.lines().map(|row| row.replace('#', "@") + &gap).collect()
+        } else {
+            continue;
+        };
+        for (row, part) in rows.iter_mut().zip(glyph) {
+            *row += &part;
+        }
+    }
+    rows
 }
 
 /// Where the ink of each row is, moved to the left edge: what tells two pictures apart.

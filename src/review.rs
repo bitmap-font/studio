@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::check::{check_files, lowest};
 use crate::engine::{Bitmap, TERMS};
+use crate::latin::{self, Set};
 use crate::project::{self, Project};
 use crate::source::Diag;
 use crate::typeset::{Cache, Font, Frame, Glyph, Piece};
@@ -46,6 +47,44 @@ fn diags(list: &[Diag]) -> Value {
 fn summary(font: &Font, base: &Font, index: usize) -> Value {
     let (g, b) = (&font.glyphs[index], &base.glyphs[index]);
     json!({"c": g.char.to_string(), "score": g.score, "before": rows(&b.bitmap), "after": rows(&g.bitmap)})
+}
+
+/// Rows as the page draws them, `#` filled.
+fn hashes(rows: Vec<String>) -> Vec<String> {
+    rows.into_iter().map(|r| r.replace('@', "#")).collect()
+}
+
+fn set(font: &Font, half: bool) -> &Set {
+    if half {
+        &font.latin.half
+    } else {
+        &font.latin.proportional
+    }
+}
+
+fn character(font: &Font, base: &Font, half: bool, c: char) -> Value {
+    let picture = |f: &Font| hashes(latin::picture_rows(set(f, half), set(f, half).get(c)));
+    json!({"c": c.to_string(), "before": picture(base), "after": picture(font)})
+}
+
+/// Every character and ligature of one width, each ligature also as its characters typed apart.
+fn ascii(font: &Font, base: &Font, half: bool) -> Value {
+    let now = set(font, half);
+    // the base passed the same check, so it has the same ligatures in the same order
+    let ligatures: Vec<Value> = now
+        .ligatures
+        .iter()
+        .zip(&set(base, half).ligatures)
+        .map(|(art, old)| {
+            let apart: Vec<String> = now.compose(&art.text).iter().map(|r| r.iter().map(|&on| if on { '#' } else { '.' }).collect()).collect();
+            json!({
+                "c": art.text, "apart": apart,
+                "before": hashes(latin::picture_rows(set(base, half), old)),
+                "after": hashes(latin::picture_rows(now, art)),
+            })
+        })
+        .collect();
+    json!({"characters": latin::characters().map(|c| character(font, base, half, c)).collect::<Vec<_>>(), "ligatures": ligatures})
 }
 
 fn changed(font: &Font, base: &Font) -> Vec<usize> {
@@ -174,14 +213,19 @@ fn api(state: &State, path: &str, query: &HashMap<String, String>) -> Option<Val
         }
         "/api/low" => json!({"glyphs": lowest(font, 200).into_iter().map(|i| summary(font, base, i)).collect::<Vec<_>>()}),
         "/api/text" => {
-            let glyphs: Vec<Value> = query
-                .get("t")?
+            let half = query.get("w").is_none_or(|w| w != "proportional");
+            let text: String = query.get("t")?.chars().take(500).collect();
+            let glyphs: Vec<Value> = text
                 .chars()
-                .take(500)
-                .map(|c| index(c).map_or(json!({"c": c.to_string()}), |i| summary(font, base, i)))
+                .map(|c| match index(c) {
+                    Some(i) => summary(font, base, i),
+                    None if (' '..='~').contains(&c) => character(font, base, half, c),
+                    None => json!({"c": c.to_string()}),
+                })
                 .collect();
-            json!({"glyphs": glyphs})
+            json!({"glyphs": glyphs, "line": hashes(latin::line(font, half, &text))})
         }
+        "/api/ascii" => json!({"half": ascii(font, base, true), "proportional": ascii(font, base, false)}),
         "/api/glyph" => glyph_json(project, font, base, index(query.get("c")?.chars().next()?)?),
         _ => return None,
     };
