@@ -2,6 +2,7 @@
 
 use crate::engine::{Bitmap, LAST_RESORT, TERMS, UNREADABLE};
 use crate::typeset::{Font, Glyph, Piece, Rect};
+use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub struct Audit {
@@ -69,12 +70,22 @@ fn holes(filled: &dyn Fn(usize, usize) -> bool, w: usize, h: usize, eared: bool)
 /// pixels inside the box each jamo was drawn into, not at the engine's scoring: the box must hold,
 /// for every closed shape of the jamo, a blank region that no 4-connected path leads out of.
 pub fn lost_insides(g: &Glyph) -> Vec<(Rect, &Piece)> {
-    let lost = |(r, piece): &&(Rect, std::sync::Arc<Piece>)| {
-        let filled = |x: usize, y: usize| g.bitmap.get(r.x + x, r.y + y);
+    lost_insides_of(&g.bitmap, &g.parts)
+}
+
+/// [`lost_insides`] of a picture not yet made a glyph.
+pub(crate) fn lost_insides_of<'a>(bitmap: &Bitmap, parts: &'a [(Rect, Arc<Piece>)]) -> Vec<(Rect, &'a Piece)> {
+    let lost = |(r, piece): &&(Rect, Arc<Piece>)| {
+        let filled = |x: usize, y: usize| bitmap.get(r.x + x, r.y + y);
         let eared = matches!(piece.jamo, 'ㅂ' | 'ㅃ' | 'ㄼ' | 'ㅄ');
         holes(&filled, r.w, r.h, eared) < closed_shapes(piece.jamo)
     };
-    g.parts.iter().filter(lost).map(|(r, piece)| (*r, piece.as_ref())).collect()
+    parts.iter().filter(lost).map(|(r, piece)| (*r, piece.as_ref())).collect()
+}
+
+/// Whether the engine could draw some part of these only unreadably. A hand drawn part is not judged.
+pub(crate) fn unreadable(parts: &[(Rect, Arc<Piece>)]) -> bool {
+    parts.iter().any(|(_, p)| p.replaced.is_none() && p.candidates[0].terms[LAST_RESORT] >= UNREADABLE)
 }
 
 /// Whether two parts of the glyph have fewer than `gap` blank pixels between them.
@@ -114,12 +125,11 @@ pub fn audit(font: &Font) -> Audit {
             continue;
         }
         let has = |at: usize| g.parts.iter().any(|(_, p)| p.replaced.is_none() && p.candidates[0].terms[at] > 0.0);
-        let unreadable = g.parts.iter().any(|(_, p)| p.replaced.is_none() && p.candidates[0].terms[LAST_RESORT] >= UNREADABLE);
         for (list, yes) in [
             (&mut out.too_close, closer(g, font.variant.pen.min_gap)),
             (&mut out.touching, closer(g, 1)),
             (&mut out.thinned, has(thin)),
-            (&mut out.unreadable, unreadable),
+            (&mut out.unreadable, unreadable(&g.parts)),
             (&mut out.dropped, g.parts.iter().any(|(_, p)| p.replaced.is_none() && p.candidates[0].invisible > 0)),
             (&mut out.straddled, has(straddle)),
         ] {
