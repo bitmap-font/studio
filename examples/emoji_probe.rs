@@ -134,7 +134,7 @@ fn draw() -> Pictures {
             let pixels = (0..SIDE * SIDE).map(|i| shape(i % SIDE, i / SIDE)).collect();
             let label: Vec<String> = name.split('-').map(|c| format!("u+{c}")).collect();
             let picture = Picture {
-                file: format!("{name}.png"),
+                file: name.to_string(),
                 line: 1,
                 size: SIDE,
                 pixels,
