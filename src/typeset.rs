@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
+use crate::latin::Latin;
 use crate::audit;
 use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, COUNTER, DISTINCT, LAST_RESORT, LOST, SHARE, TERMS};
 use crate::overrides::Target;
@@ -1147,6 +1148,8 @@ pub struct Font {
     pub variant: Variant,
     /// 11172 glyphs in code point order
     pub glyphs: Vec<Glyph>,
+    /// ASCII, drawn by hand
+    pub latin: Arc<Latin>,
 }
 
 pub fn decompose(c: char) -> (char, char, Option<char>) {
@@ -1352,7 +1355,12 @@ fn typeset_variant(project: &Project, variant: &Variant, cache: &Cache) -> Resul
             replaced: replaced.map(|o| (o.file.clone(), o.line)),
         });
     }
-    Ok(Font { variant: variant.clone(), glyphs })
+    let latin = project.latin[&variant.id].clone();
+    Ok(Font {
+        variant: variant.clone(),
+        glyphs,
+        latin,
+    })
 }
 
 /// Every variant of the project, one thread each.

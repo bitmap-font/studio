@@ -46,7 +46,7 @@ fn write_png(path: &Path, image: &Image) {
     encoder.write_header().unwrap().write_image_data(&data).unwrap();
 }
 
-/// Drawn in both sizes. The keycap waits: the font has no `1`.
+/// Drawn in both sizes. The keycap waits: there is no picture of U+20E3.
 const NAMES: [&str; 21] = [
     "1f600",
     "2764-fe0f",
@@ -373,7 +373,7 @@ fn check_tells_what_is_not_drawn_and_passes() {
     let all = all.join("\n");
     assert!(all.contains("14x14/1f680.png:1: warning: no 7x7 picture"), "{all}");
     for size in ["7x7", "14x14"] {
-        let keycap = format!("{size}/31-fe0f-20e3.png:1: warning: skipped: no picture or text glyph of its own for U+0031, U+20E3;");
+        let keycap = format!("{size}/31-fe0f-20e3.png:1: warning: skipped: no picture or text glyph of its own for U+20E3;");
         assert!(all.contains(&keycap), "{all}");
     }
     let flags: Vec<&str> = all.lines().filter(|l| l.contains("flags take")).collect();
@@ -509,7 +509,7 @@ fn the_shipped_pictures_have_no_error() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// A digit or `♀` this font does not draw stays with the fonts behind it, so the sequences that need
+/// A `♀` this font does not draw stays with the fonts behind it, so the sequences that need
 /// it are left out; they come back once the font has the character.
 #[test]
 fn a_sequence_waits_for_the_text_character_it_is_built_on() {
@@ -524,23 +524,25 @@ fn a_sequence_waits_for_the_text_character_it_is_built_on() {
 
     let file = write(&font);
     let face = library.new_memory_face(file, 0).unwrap();
-    for c in ['1', '\u{2640}', '\u{1F3C3}', '\u{200D}'] {
+    for c in ['\u{2640}', '\u{1F3C3}', '\u{200D}'] {
         assert_eq!(face.get_char_index(c as usize), None, "{c:?} is taken from other fonts");
     }
     assert!(face.get_char_index(0x1F600).is_some());
 
-    // as if the font had learnt to write `1`
-    let mut one = font.glyphs.pop().unwrap();
-    one.char = '1';
-    font.glyphs.insert(0, one);
+    // as if the font had learnt to write `♀`
+    let mut female = font.glyphs.pop().unwrap();
+    female.char = '\u{2640}';
+    font.glyphs.insert(0, female);
     let file = write(&font);
     let face = library.new_memory_face(file.clone(), 0).unwrap();
-    assert_eq!(face.get_char_index('1' as usize), Some(1), "`1` keeps the text glyph");
+    assert_eq!(face.get_char_index(0x2640), Some(1), "`♀` keeps the text glyph");
+    let one = face.get_char_index('1' as usize).expect("the font draws `1`");
     let shaper = Shaper::new(file);
     let keycap = shaper.glyph("1\u{FE0F}\u{20E3}");
     assert_eq!(shaper.glyph("1\u{20E3}"), keycap);
     assert!(!shaper.svg(keycap).is_empty());
-    assert_eq!(shaper.svg(shaper.glyph("1")), "");
+    assert_eq!(shaper.shape("1")[0].0, one, "`1` keeps the text glyph");
+    assert_eq!(shaper.svg(one), "");
 }
 
 fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {

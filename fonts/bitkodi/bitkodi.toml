@@ -44,6 +44,8 @@ emoji = 7
 [[variant]]
 id = "8x2"
 name = "Bitkodi 8 Bold 16"
+# 반각에서 7px까지 그리는 글자(기본은 6px)
+wide = "MWmw#%&@"
 cell = [16, 16]
 draw = [14, 14]
 stroke = [2, 2]
@@ -54,6 +56,8 @@ emoji = 7
 [[variant]]
 id = "16"
 name = "Bitkodi 16"
+# 반각에서 7px까지 그리는 글자(기본은 6px)
+wide = "MWmw#%&@"
 cell = [16, 16]
 draw = [14, 14]
 stroke = [2, 1]

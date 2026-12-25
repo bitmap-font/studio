@@ -17,13 +17,13 @@ fn expected(font: &Font, index: usize) -> Vec<u32> {
     rows
 }
 
-fn freetype_cell(face: &freetype::Face, font: &Font, c: char) -> Vec<u32> {
+fn freetype_cell(face: &freetype::Face, font: &Font, c: char, advance: usize) -> Vec<u32> {
     let (cell, draw) = (font.variant.cell, font.variant.draw);
     let code = c as usize;
     assert!(face.get_char_index(code).is_some_and(|g| g > 0), "{c} is not mapped");
     face.load_char(code, LoadFlag::RENDER | LoadFlag::TARGET_MONO | LoadFlag::NO_HINTING).unwrap();
     let slot = face.glyph();
-    assert_eq!((slot.advance().x >> 6) as usize, cell.0, "advance of {c}");
+    assert_eq!((slot.advance().x >> 6) as usize, advance, "advance of {c}");
     let bitmap = slot.bitmap();
     let mut out = vec![0u32; cell.1];
     for row in 0..bitmap.rows() {
@@ -70,7 +70,7 @@ unsafe extern "C" fn line_to(_: Funcs, pen: *mut c_void, _: *mut c_void, x: f32,
 unsafe extern "C" fn close(_: Funcs, _: *mut c_void, _: *mut c_void, _: *mut c_void) {}
 
 /// Shapes the text and rasterises HarfBuzz's outlines at pixel centres with the nonzero rule.
-fn harfbuzz_cells(file: &[u8], font: &Font, text: &str) -> Vec<Vec<u32>> {
+fn harfbuzz_cells(file: &[u8], font: &Font, text: &str, advance: usize) -> Vec<Vec<u32>> {
     let (cell, draw) = (font.variant.cell, font.variant.draw);
     let unit = (1024 / cell.1) as f32;
     unsafe {
@@ -93,7 +93,7 @@ fn harfbuzz_cells(file: &[u8], font: &Font, text: &str) -> Vec<Vec<u32>> {
             .zip(positions)
             .map(|(info, position)| {
                 assert_ne!(info.codepoint, 0, "shaped to .notdef");
-                assert_eq!(position.x_advance, (cell.0 as f32 * unit) as i32);
+                assert_eq!(position.x_advance, (advance as f32 * unit) as i32);
                 let mut pen = Pen::default();
                 hb_font_draw_glyph(hb_font, info.codepoint, funcs, (&raw mut pen).cast());
                 (0..cell.1)
@@ -144,22 +144,23 @@ fn builds_are_byte_identical_and_render_like_the_engine() {
         assert_eq!(file, std::fs::read(out[1].0.join(&name)).unwrap(), "{name} differs between two builds");
 
         let face = library.new_memory_face(file.clone(), 0).unwrap();
-        // 11172 syllables, .notdef and the space
-        assert_eq!(face.num_glyphs(), 11174);
+        // 11172 syllables, .notdef, the 95 ASCII characters and the spacer of the ligatures
+        assert_eq!(face.num_glyphs(), 11269);
         face.set_pixel_sizes(0, font.variant.cell.1 as u32).unwrap();
         for (i, c) in syllables.chars().enumerate() {
-            assert_eq!(freetype_cell(&face, font, c), expected(font, i), "FreeType draws {c} differently in {name}");
+            assert_eq!(freetype_cell(&face, font, c, font.variant.cell.0), expected(font, i), "FreeType draws {c} differently in {name}");
         }
         face.load_glyph(0, LoadFlag::RENDER | LoadFlag::TARGET_MONO).unwrap();
         assert!(face.glyph().bitmap().rows() > 0, ".notdef is blank");
 
-        // a space is as wide as a syllable and inks nothing, in both rasterisers
+        // a space is half as wide as a syllable and inks nothing, in both rasterisers
+        let half = font.variant.cell.0 / 2;
         face.set_pixel_sizes(0, font.variant.cell.1 as u32).unwrap();
         let blank = vec![0; font.variant.cell.1];
-        assert_eq!(freetype_cell(&face, font, ' '), blank, "{name}");
-        assert_eq!(harfbuzz_cells(&file, font, " "), [blank], "{name}");
+        assert_eq!(freetype_cell(&face, font, ' ', half), blank, "{name}");
+        assert_eq!(harfbuzz_cells(&file, font, " ", half), [blank], "{name}");
 
-        let drawn = harfbuzz_cells(&file, font, &syllables);
+        let drawn = harfbuzz_cells(&file, font, &syllables, font.variant.cell.0);
         assert_eq!(drawn.len(), 11172);
         for (i, cell) in drawn.iter().enumerate() {
             assert_eq!(*cell, expected(font, i), "HarfBuzz draws {} differently in {name}", font.glyphs[i].char);

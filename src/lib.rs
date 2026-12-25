@@ -3,6 +3,8 @@ pub mod check;
 pub mod color;
 pub mod emoji;
 pub mod engine;
+pub mod gsub;
+pub mod latin;
 pub mod overrides;
 pub mod project;
 pub mod review;

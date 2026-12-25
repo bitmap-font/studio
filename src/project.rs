@@ -1,11 +1,14 @@
-//! A font project: `bitkodi.toml`, `consonant/*.stroke`, `vowel/*.stroke`, `overrides/*.yaff`.
+//! A font project: `bitkodi.toml`, `consonant/*.stroke`, `vowel/*.stroke`, `overrides/*.yaff`,
+//! `latin/<variant>/{half,proportional}.yaff`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 use crate::emoji;
 use crate::engine::Pen;
+use crate::latin::{self, Latin};
 use crate::overrides::{self, Override};
 use crate::source::{self, Diag, Shape};
 
@@ -29,6 +32,8 @@ pub struct Variant {
     pub emoji: Option<usize>,
     /// protrude the top-left corner and clip the bottom-left one
     pub iyagi_corner: bool,
+    /// ASCII characters whose half-width drawing may reach into half of the gap
+    pub wide: String,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +52,8 @@ pub struct Project {
     pub compound: BTreeMap<char, (char, char)>,
     pub cluster: BTreeMap<char, (char, char)>,
     pub overrides: Vec<Override>,
+    /// ASCII by variant id
+    pub latin: BTreeMap<String, Arc<Latin>>,
 }
 
 /// Project files by path relative to the project directory.
@@ -55,7 +62,7 @@ pub type Files = BTreeMap<String, String>;
 fn wanted(path: &str) -> bool {
     path == "bitkodi.toml"
         || (path.starts_with("consonant/") || path.starts_with("vowel/")) && path.ends_with(".stroke")
-        || path.starts_with("overrides/") && path.ends_with(".yaff")
+        || (path.starts_with("overrides/") || path.starts_with("latin/")) && path.ends_with(".yaff")
 }
 
 pub fn read_dir(dir: &Path) -> Result<Files, Diag> {
@@ -77,6 +84,26 @@ pub fn read_dir(dir: &Path) -> Result<Files, Diag> {
             let relative = format!("{sub}/{name}");
             if wanted(&relative) {
                 files.insert(relative, std::fs::read_to_string(&path).map_err(|e| io(&path, e))?);
+            }
+        }
+    }
+    // `check` asks for the files each variant needs, so a missing folder is reported there
+    let folder = dir.join("latin");
+    if folder.exists() {
+        for variant in std::fs::read_dir(&folder).map_err(|e| io(&folder, e))? {
+            let variant = variant.map_err(|e| io(&folder, e))?.path();
+            if !variant.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&variant).map_err(|e| io(&variant, e))? {
+                let path = entry.map_err(|e| io(&variant, e))?.path();
+                let Ok(relative) = path.strip_prefix(dir) else { continue };
+                let Some(relative) = relative.to_str() else {
+                    return Err(Diag::error(&path.display().to_string(), 1, "file name is not UTF-8"));
+                };
+                if wanted(relative) {
+                    files.insert(relative.to_string(), std::fs::read_to_string(&path).map_err(|e| io(&path, e))?);
+                }
             }
         }
     }
@@ -154,7 +181,7 @@ pub fn load(files: &Files, prefix: &str) -> (Option<Project>, Vec<Diag>) {
                 }
                 Err(d) => diags.push(d),
             }
-        } else if path.ends_with(".yaff") {
+        } else if path.starts_with("overrides/") {
             match overrides::parse(&file, text) {
                 Ok(list) => overrides.extend(list),
                 Err(d) => diags.push(d),
@@ -165,6 +192,8 @@ pub fn load(files: &Files, prefix: &str) -> (Option<Project>, Vec<Diag>) {
     let Some(mut project) = manifest else {
         return (None, diags);
     };
+
+    project.latin = latin::load(files, prefix, &project.variants, &mut diags);
 
     // every jamo a syllable can ask for must exist, directly or as a cluster of existing ones
     let present = |c: char| files.keys().any(|k| *k == format!("consonant/{c}.stroke") || *k == format!("vowel/{c}.stroke"));
@@ -298,7 +327,7 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
         .ok_or_else(|| fail("variant", "missing [[variant]]".into()))?
     {
         let v = v.as_table().ok_or_else(|| fail("variant", "[[variant]] must be a table".into()))?;
-        known(v, &["id", "name", "cell", "draw", "stroke", "gap", "min_gap", "corner", "emoji"])?;
+        known(v, &["id", "name", "cell", "draw", "stroke", "gap", "min_gap", "corner", "emoji", "wide"])?;
         let (cell, draw, stroke) = (pair(v, "cell")?, pair(v, "draw")?, pair(v, "stroke")?);
         let id = string(v, "id")?;
         let gap = v.get("gap").and_then(number).ok_or_else(|| fail("gap", "`gap` must be a number".into()))?;
@@ -343,6 +372,10 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
             },
             iyagi_corner,
             emoji,
+            wide: match v.get("wide") {
+                None => String::new(),
+                Some(_) => string(v, "wide")?,
+            },
         });
     }
     let name = string(&table, "name")?;
@@ -360,5 +393,6 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
         compound,
         cluster,
         overrides: Vec::new(),
+        latin: BTreeMap::new(),
     })
 }

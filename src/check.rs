@@ -93,7 +93,7 @@ pub fn check_dir(dir: &Path, cache: &Cache) -> Checked {
     checked.diags.extend(diags);
     // every variant has the same text characters
     if let Some(font) = checked.result.as_ref().and_then(|r| r.1.first()) {
-        let text = font.glyphs.iter().map(|g| g.char as u32).chain([0x20]).collect();
+        let text = font.glyphs.iter().map(|g| g.char as u32).chain(crate::latin::characters().map(u32::from)).collect();
         checked.diags.extend(emoji.sequence_notices(&prefix, &text));
     }
     checked.emoji = emoji;

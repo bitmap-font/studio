@@ -38,6 +38,15 @@ pub fn copy_project(to: &Path) {
             std::fs::copy(&path, to.join(sub).join(path.file_name().unwrap())).unwrap();
         }
     }
+    for variant in std::fs::read_dir(from.join("latin")).unwrap() {
+        let folder = variant.unwrap().path();
+        let target = to.join("latin").join(folder.file_name().unwrap());
+        std::fs::create_dir_all(&target).unwrap();
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            std::fs::copy(&path, target.join(path.file_name().unwrap())).unwrap();
+        }
+    }
     std::fs::create_dir_all(to.join("overrides")).unwrap();
 }
 

@@ -76,8 +76,10 @@ fn run(args: &Args) -> Result<bool, String> {
     for font in &fonts {
         let v = &font.variant;
         let emoji = checked.emoji.scaled(v.emoji, v.draw.0);
-        let bytes = bitkodi::ttf::write(font, &emoji, &v.name, project.timestamp).map_err(|e| format!("variant `{}`: {e}", v.id))?;
-        files.push(bytes);
+        for (suffix, write) in [("", bitkodi::ttf::write as fn(_, _, _, _) -> _), ("-Proportional", bitkodi::ttf::write_proportional)] {
+            let bytes = write(font, &emoji, &v.name, project.timestamp).map_err(|e| format!("variant `{}`: {e}", v.id))?;
+            files.push((format!("{}-{}{suffix}.ttf", project.name, v.id), bytes));
+        }
     }
     if args.command == "check" {
         println!("ok: {} variants x 11172 syllables, {} warning(s)", fonts.len(), checked.diags.len());
@@ -99,10 +101,13 @@ fn run(args: &Args) -> Result<bool, String> {
         return Ok(true);
     }
     std::fs::create_dir_all(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
-    for (font, bytes) in fonts.iter().zip(files) {
+    for (file, bytes) in &files {
+        let path = args.out.join(file);
+        save(&path, bytes)?;
+        println!("{} {} bytes, {} glyphs", path.display(), bytes.len(), glyph_count(bytes));
+    }
+    for font in &fonts {
         let v = &font.variant;
-        let path = args.out.join(format!("{}-{}.ttf", project.name, v.id));
-        save(&path, &bytes)?;
 
         let groups = duplicates(font);
         let syllables: usize = groups.iter().map(Vec::len).sum();
@@ -119,14 +124,7 @@ fn run(args: &Args) -> Result<bool, String> {
             writeln!(report, "{} {:.2}\n{}", g.char, g.score, g.bitmap.text()).unwrap();
         }
         save(&args.out.join(format!("lowest-{}.txt", v.id)), report.as_bytes())?;
-        println!(
-            "{} {} bytes, {} glyphs; identical: {} groups / {syllables} syllables ({})",
-            path.display(),
-            bytes.len(),
-            glyph_count(&bytes),
-            groups.len(),
-            duplicates_path.display()
-        );
+        println!("{}: identical: {} groups / {syllables} syllables ({})", v.id, groups.len(), duplicates_path.display());
     }
     Ok(true)
 }

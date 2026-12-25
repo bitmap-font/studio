@@ -99,7 +99,32 @@ fn label(text: &str) -> Option<(Target, Option<String>)> {
 
 pub fn parse(file: &str, text: &str) -> Result<Vec<Override>, Diag> {
     let mut out = Vec::new();
-    let mut labels: Vec<(Target, Option<String>, usize)> = Vec::new();
+    for ((target, variant), line, bitmap) in blocks(file, text, label)? {
+        if let Target::Piece { width: w, height: h, .. } = target {
+            if (w, h) != (bitmap.width, bitmap.height()) {
+                return Err(Diag::error(
+                    file,
+                    line,
+                    format!("label says {w}x{h} but the bitmap is {}x{}", bitmap.width, bitmap.height()),
+                ));
+            }
+        }
+        out.push(Override {
+            target,
+            variant,
+            bitmap,
+            file: file.to_string(),
+            line,
+        });
+    }
+    Ok(out)
+}
+
+/// The YAFF subset: every label with its line and the bitmap below it. `label` reads a label
+/// without its `:`.
+pub(crate) fn blocks<T>(file: &str, text: &str, label: impl Fn(&str) -> Option<T>) -> Result<Vec<(T, usize, Bitmap)>, Diag> {
+    let mut out = Vec::new();
+    let mut labels: Vec<(T, usize)> = Vec::new();
     let mut rows: Vec<(&str, usize)> = Vec::new();
     let lines = text.lines().chain([""]);
     for (index, raw) in lines.enumerate() {
@@ -128,23 +153,8 @@ pub fn parse(file: &str, text: &str) -> Result<Vec<Override>, Diag> {
                     }
                 }
             }
-            for (target, variant, line) in labels.drain(..) {
-                if let Target::Piece { width: w, height: h, .. } = target {
-                    if (w, h) != (bitmap.width, bitmap.height()) {
-                        return Err(Diag::error(
-                            file,
-                            line,
-                            format!("label says {w}x{h} but the bitmap is {}x{}", bitmap.width, bitmap.height()),
-                        ));
-                    }
-                }
-                out.push(Override {
-                    target,
-                    variant,
-                    bitmap: bitmap.clone(),
-                    file: file.to_string(),
-                    line,
-                });
+            for (name, line) in labels.drain(..) {
+                out.push((name, line, bitmap.clone()));
             }
             rows.clear();
         }
@@ -154,10 +164,9 @@ pub fn parse(file: &str, text: &str) -> Result<Vec<Override>, Diag> {
         let name = line
             .strip_suffix(':')
             .ok_or_else(|| Diag::error(file, n, format!("expected a label ending in `:`, got `{line}`")))?;
-        let (target, variant) = label(name).ok_or_else(|| Diag::error(file, n, format!("unknown override label `{name}`")))?;
-        labels.push((target, variant, n));
+        labels.push((label(name).ok_or_else(|| Diag::error(file, n, format!("unknown label `{name}`")))?, n));
     }
-    if let Some((_, _, line)) = labels.first() {
+    if let Some((_, line)) = labels.first() {
         return Err(Diag::error(file, *line, "label without a bitmap"));
     }
     Ok(out)

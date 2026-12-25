@@ -1,5 +1,5 @@
-//! The colour emoji part of a font: extra glyphs, COLR v0 with CPAL, SVG, ligatures (GSUB) and the
-//! code points that reach them.
+//! The colour emoji part of a font: extra glyphs, COLR v0 with CPAL, SVG, ligatures and the code
+//! points that reach them.
 //!
 //! Colours are stacked with each layer also filling what the layers above it cover, so that two
 //! colours never merely touch and no renderer can show a seam between them.
@@ -9,19 +9,20 @@ use std::fmt::Write as _;
 
 use crate::emoji::{invisible, lacking, text_default, Picture, Sequence, VS15, VS16};
 use crate::engine::Bitmap;
+use crate::gsub::Ligatures;
 use crate::ttf::{contours, u16be, u32be, words};
 
 /// glyph ids are 16 bits and `maxp` counts them in 16
 const MAX_GLYPHS: usize = 0xFFFF;
-/// a ligature subtable is split before its 16-bit offsets run out
-const SUBTABLE: usize = 0xF000;
 
 #[derive(Default)]
 pub struct Color {
     /// appended after the glyphs of the text
     pub glyphs: Vec<Bitmap>,
     pub cmap: BTreeMap<u32, u16>,
-    /// `COLR`, `CPAL`, `GSUB`, `SVG `, empty without emoji
+    /// spelled out sequences, for the `ccmp` feature of `GSUB`
+    pub ligatures: Ligatures,
+    /// `COLR`, `CPAL`, `SVG `, empty without emoji
     pub tables: Vec<(&'static [u8; 4], Vec<u8>)>,
     /// cmap format 14, empty without a variation sequence
     pub variations: Vec<u8>,
@@ -155,7 +156,7 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, text: &BTreeMap<u32, u16>, 
     }
 
     // first glyph to (the rest, the ligature), longest first
-    let mut ligatures: BTreeMap<u16, Vec<(Vec<u16>, u16)>> = BTreeMap::new();
+    let mut ligatures = Ligatures::new();
     let mut longest = 0;
     for (&sequence, &picture) in pictures.iter().filter(|(s, _)| s.len() > 1) {
         let glyph = glyphs.push(mask(picture, |_| true))?;
@@ -235,16 +236,13 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, text: &BTreeMap<u32, u16>, 
     }
     svg.extend(documents.iter().flat_map(|d| d.1.bytes()));
 
-    let mut tables = vec![(b"COLR", colr), (b"CPAL", cpal)];
-    if !ligatures.is_empty() {
-        tables.push((b"GSUB", gsub(&ligatures)?));
-    }
-    tables.push((b"SVG ", svg));
+    let tables = vec![(b"COLR", colr), (b"CPAL", cpal), (b"SVG ", svg)];
 
     Ok(Color {
         variations: variations(&as_text, &as_emoji),
         glyphs: glyphs.list,
         cmap,
+        ligatures,
         tables,
         longest_ligature: longest,
         zero_width,
@@ -304,89 +302,3 @@ fn variations(as_text: &BTreeSet<u32>, as_emoji: &BTreeMap<u32, Option<u16>>) ->
     out
 }
 
-type LigatureSet = Vec<(Vec<u16>, u16)>;
-
-fn ligature_set(set: &LigatureSet) -> Vec<u8> {
-    let (mut head, mut body) = (Vec::new(), Vec::new());
-    u16be(&mut head, set.len() as u16);
-    for (rest, glyph) in set {
-        u16be(&mut head, (2 + 2 * set.len() + body.len()) as u16);
-        words(&mut body, &[*glyph as i32, rest.len() as i32 + 1]);
-        for &g in rest {
-            u16be(&mut body, g);
-        }
-    }
-    head.extend(body);
-    head
-}
-
-/// LigatureSubstFormat1 over some first glyphs.
-fn subtable(sets: &[(u16, Vec<u8>)]) -> Vec<u8> {
-    let header = 6 + 2 * sets.len();
-    let coverage = 4 + 2 * sets.len();
-    let mut out = Vec::new();
-    words(&mut out, &[1, header as i32, sets.len() as i32]);
-    let mut offset = header + coverage;
-    for (_, set) in sets {
-        u16be(&mut out, offset as u16);
-        offset += set.len();
-    }
-    words(&mut out, &[1, sets.len() as i32]);
-    for (first, _) in sets {
-        u16be(&mut out, *first);
-    }
-    out.extend(sets.iter().flat_map(|s| &s.1));
-    out
-}
-
-/// One `ccmp` ligature lookup, through extension subtables so that it can outgrow 64 KiB.
-fn gsub(ligatures: &BTreeMap<u16, LigatureSet>) -> Result<Vec<u8>, String> {
-    let mut chunks: Vec<Vec<(u16, Vec<u8>)>> = vec![Vec::new()];
-    let mut size = 0;
-    for (&first, set) in ligatures {
-        let bytes = ligature_set(set);
-        // the set, its offset and its coverage entry
-        let cost = bytes.len() + 4;
-        if cost > SUBTABLE {
-            return Err(format!("too many emoji sequences start with glyph {first}"));
-        }
-        if size + cost > SUBTABLE {
-            chunks.push(Vec::new());
-            size = 0;
-        }
-        size += cost;
-        chunks.last_mut().unwrap().push((first, bytes));
-    }
-    let subtables: Vec<Vec<u8>> = chunks.iter().map(|c| subtable(c)).collect();
-
-    let mut out = Vec::new();
-    words(&mut out, &[1, 0, 10, 30, 44]);
-    // ScriptList: DFLT with its default LangSys, which uses feature 0
-    words(&mut out, &[1]);
-    out.extend(*b"DFLT");
-    words(&mut out, &[8, 4, 0, 0, 0xFFFF, 1, 0]);
-    // FeatureList: ccmp, which shapers apply without being asked, using lookup 0
-    words(&mut out, &[1]);
-    out.extend(*b"ccmp");
-    words(&mut out, &[8, 0, 1, 0]);
-    // LookupList
-    words(&mut out, &[1, 4]);
-    let n = subtables.len();
-    words(&mut out, &[7, 0, n as i32]);
-    // the lookup header, its offsets and the extension records lie within 16-bit offsets
-    let extensions = 6 + 2 * n;
-    if extensions + 8 * n > 0xFFFF {
-        return Err(format!("{n} ligature subtables are more than a lookup can point to"));
-    }
-    for i in 0..n {
-        u16be(&mut out, (extensions + 8 * i) as u16);
-    }
-    let mut after = 8 * n;
-    for (i, sub) in subtables.iter().enumerate() {
-        words(&mut out, &[1, 4]);
-        u32be(&mut out, (after - 8 * i) as u32);
-        after += sub.len();
-    }
-    out.extend(subtables.concat());
-    Ok(out)
-}
