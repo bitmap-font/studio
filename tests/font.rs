@@ -144,11 +144,15 @@ fn builds_are_byte_identical_and_render_like_the_engine() {
         assert_eq!(file, std::fs::read(out[1].0.join(&name)).unwrap(), "{name} differs between two builds");
 
         let face = library.new_memory_face(file.clone(), 0).unwrap();
-        // 11172 syllables, .notdef, the 95 ASCII characters and the spacer of the ligatures
-        assert_eq!(face.num_glyphs(), 11269);
+        // 11172 syllables, .notdef, the 95 ASCII characters, 21 ligatures and their spacer
+        assert_eq!(face.num_glyphs(), 11290);
         face.set_pixel_sizes(0, font.variant.cell.1 as u32).unwrap();
         for (i, c) in syllables.chars().enumerate() {
-            assert_eq!(freetype_cell(&face, font, c, font.variant.cell.0), expected(font, i), "FreeType draws {c} differently in {name}");
+            assert_eq!(
+                freetype_cell(&face, font, c, font.variant.cell.0),
+                expected(font, i),
+                "FreeType draws {c} differently in {name}"
+            );
         }
         face.load_glyph(0, LoadFlag::RENDER | LoadFlag::TARGET_MONO).unwrap();
         assert!(face.glyph().bitmap().rows() > 0, ".notdef is blank");

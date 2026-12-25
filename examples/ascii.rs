@@ -118,7 +118,19 @@ fn pictures(set: &Set, list: &[Art], per_line: usize) -> String {
             let row: Vec<String> = line
                 .iter()
                 .zip(&wide)
-                .map(|(a, &w)| (0..w).map(|x| if x < a.bitmap.width && a.bitmap.get(x, y) { '@' } else if x < set.advance(a) { '.' } else { ' ' }).collect())
+                .map(|(a, &w)| {
+                    (0..w)
+                        .map(|x| {
+                            if x < a.bitmap.width && a.bitmap.get(x, y) {
+                                '@'
+                            } else if x < set.advance(a) {
+                                '.'
+                            } else {
+                                ' '
+                            }
+                        })
+                        .collect()
+                })
                 .collect();
             writeln!(out, "{}", row.join("  ").trim_end()).unwrap();
         }
@@ -130,7 +142,14 @@ fn pictures(set: &Set, list: &[Art], per_line: usize) -> String {
 /// Pixels two drawings differ in, at the sideways offset that brings them closest.
 fn apart(a: &Art, b: &Art) -> u32 {
     (0..5)
-        .map(|shift| a.bitmap.rows.iter().zip(&b.bitmap.rows).map(|(x, y)| ((u64::from(*x) << 2) ^ (u64::from(*y) << shift)).count_ones()).sum())
+        .map(|shift| {
+            a.bitmap
+                .rows
+                .iter()
+                .zip(&b.bitmap.rows)
+                .map(|(x, y)| ((u64::from(*x) << 2) ^ (u64::from(*y) << shift)).count_ones())
+                .sum()
+        })
         .min()
         .unwrap()
 }

@@ -123,15 +123,22 @@ fn offset16(out: &mut Vec<u8>, at: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// `features` in tag order, each with the lookups it switches on.
-pub fn table(lookups: &[Lookup], features: &[(&[u8; 4], Vec<u16>)]) -> Result<Vec<u8>, String> {
+/// `features` in tag order, each with the lookups it switches on, and `scripts` in tag order, each
+/// with the indices of the features it uses.
+pub fn table(lookups: &[Lookup], features: &[(&[u8; 4], Vec<u16>)], scripts: &[(&[u8; 4], Vec<u16>)]) -> Result<Vec<u8>, String> {
     let n = features.len();
-    // ScriptList: DFLT with its default LangSys, which uses every feature
-    let mut scripts = Vec::new();
-    words(&mut scripts, &[1]);
-    scripts.extend(*b"DFLT");
-    words(&mut scripts, &[8, 4, 0, 0, 0xFFFF, n as i32]);
-    words(&mut scripts, &(0..n as i32).collect::<Vec<_>>());
+    // ScriptList: every script has a default LangSys only
+    let (mut records, mut systems) = (Vec::new(), Vec::new());
+    u16be(&mut records, scripts.len() as u16);
+    for (tag, used) in scripts {
+        records.extend(*tag);
+        u16be(&mut records, (2 + 6 * scripts.len() + systems.len()) as u16);
+        words(&mut systems, &[4, 0, 0, 0xFFFF, used.len() as i32]);
+        for &f in used {
+            u16be(&mut systems, f);
+        }
+    }
+    let scripts = [records, systems].concat();
 
     let mut list = Vec::new();
     let mut bodies = Vec::new();

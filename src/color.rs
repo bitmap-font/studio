@@ -301,4 +301,3 @@ fn variations(as_text: &BTreeSet<u32>, as_emoji: &BTreeMap<u32, Option<u16>>) ->
     out.extend(data);
     out
 }
-

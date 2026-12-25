@@ -542,18 +542,25 @@ fn serialise(font: &Font, half: bool, emoji: &BTreeMap<Sequence, Picture>, famil
         emoji_lookups.push(0);
     }
     let (symbols, letters) = substitutions(set, &ascii, &mut lookups)?;
+    // HarfBuzz switches `calt` off for Hangul, the script an arrow between syllables takes, so that
+    // script reaches the symbol ligatures through a `liga` of its own
     let mut features: Vec<(&[u8; 4], Vec<u16>)> = vec![(b"calt", vec![symbols])];
-    if !emoji_lookups.is_empty() {
+    let ccmp = (!emoji_lookups.is_empty()).then(|| {
         features.push((b"ccmp", emoji_lookups));
-    }
+        features.len() as u16 - 1
+    });
+    let mut default: Vec<u16> = (0..features.len() as u16).collect();
     if let Some(letters) = letters {
+        default.push(features.len() as u16);
         features.push((b"liga", vec![letters]));
     }
+    let hangul: Vec<u16> = ccmp.into_iter().chain([features.len() as u16]).collect();
+    features.push((b"liga", std::iter::once(symbols).chain(letters).collect()));
     // half-width ligatures keep a glyph a character, so only the proportional ones need carets
     if !half {
         tables.push((b"GDEF", gsub::carets(&carets(set, &ascii, unit))));
     }
-    tables.push((b"GSUB", gsub::table(&lookups, &features)?));
+    tables.push((b"GSUB", gsub::table(&lookups, &features, &[(b"DFLT", default), (b"hang", hangul)])?));
     // tables must be listed in tag order
     tables.sort_by_key(|t| t.0);
     let mut file = Vec::new();
