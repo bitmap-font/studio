@@ -533,11 +533,21 @@ fn property(file: &str, header: &mut Header, lines: &[Line], at: &mut usize) -> 
             }
         }
         "color.canvas" => {
-            let numbers: Vec<f64> = values.iter().flat_map(|v| v.1.split_whitespace()).filter_map(|n| n.parse().ok()).collect();
-            let words = values.iter().flat_map(|v| v.1.split_whitespace()).count();
-            match numbers[..] {
-                [w, h] if words == 2 && w >= 1.0 && h >= 1.0 && w.is_finite() && h.is_finite() => header.canvas = Some((w, h)),
-                _ => return Err(err(first.number, "color.canvas is `WIDTH HEIGHT`, two numbers of at least 1".into())),
+            if header.canvas.is_some() {
+                return Err(err(first.number, "color.canvas is declared twice".into()));
+            }
+            let words: Vec<&str> = values.iter().flat_map(|v| v.1.split_whitespace()).collect();
+            // bounded so that thousandths of a coordinate stay small
+            let side = |w: &str| w.parse::<f64>().ok().filter(|&v| (1.0..=1000.0).contains(&v) && thousandths(v));
+            let sides: Option<Vec<f64>> = words.iter().map(|w| side(w)).collect();
+            match sides.as_deref() {
+                Some(&[w, h]) => header.canvas = Some((w, h)),
+                _ => {
+                    return Err(err(
+                        first.number,
+                        "color.canvas is `WIDTH HEIGHT`, two numbers from 1 to 1000 with at most 3 decimals".into(),
+                    ))
+                }
             }
         }
         other => return Err(err(first.number, format!("unknown property `{other}` (color.palette, color.canvas)"))),

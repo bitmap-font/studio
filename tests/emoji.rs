@@ -707,3 +707,23 @@ fn a_coordinate_finer_than_a_thousandth_is_refused() {
     }
     assert_eq!(said(&drawn("16 16", &["Y fill ellipse cx=7.24 cy=2.869 rx=2.361 ry=1.797"])), [""; 0]);
 }
+
+/// A canvas so large that the thousandths overflow, and a second canvas that would silently win.
+#[test]
+fn a_canvas_is_bounded_and_declared_once() {
+    let huge = "10000000000000000 10000000000000000";
+    let got = said(&drawn(
+        huge,
+        &["Y fill ellipse cx=4000000000000000 cy=4000000000000000 rx=4000000000000000 ry=4000000000000000"],
+    ));
+    assert!(got[0].starts_with("emoji/a.yaff:3: error: color.canvas is"), "{got:?}");
+    for canvas in ["1001 16", "16 0.5", "16.00001 16", "nan 16", "inf 16"] {
+        assert!(
+            said(&drawn(canvas, &["Y line path d=\"M0 0 H1\""]))[0].starts_with("emoji/a.yaff:3: error: color.canvas is"),
+            "{canvas}"
+        );
+    }
+    let twice = said("color.palette:\n    Y #ffcc33\ncolor.canvas: 16 16\ncolor.canvas: 32 32\n");
+    assert_eq!(twice, ["emoji/a.yaff:4: error: color.canvas is declared twice"]);
+    assert_eq!(said(&drawn("1000 1000", &["Y line path d=\"M0 0 L1000 1000\""])), [""; 0]);
+}
