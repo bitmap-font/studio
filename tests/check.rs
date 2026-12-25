@@ -141,12 +141,27 @@ fn piece_overrides_replace_consonants_and_vowels() {
 #[test]
 fn a_misspelt_setting_is_an_error() {
     let manifest = std::fs::read_to_string(source_project().join("bitkodi.toml")).unwrap();
-    let line = manifest.lines().position(|l| l.starts_with("corner")).unwrap() + 1;
+    let line = manifest.lines().position(|l| l.starts_with("beak")).unwrap() + 1;
     fails(
-        with("bitkodi.toml", &manifest.replace("corner =", "conrer =")),
-        &format!("bitkodi.toml:{line}: error: unknown key `conrer`"),
+        with("bitkodi.toml", &manifest.replace("beak =", "baek =")),
+        &format!("bitkodi.toml:{line}: error: unknown key `baek`"),
+    );
+    fails(
+        with("bitkodi.toml", &manifest.replace("beak = true", "beak = \"yes\"")),
+        &format!("bitkodi.toml:{line}: error: `beak` must be true or false"),
     );
     passes(with("bitkodi.toml", &manifest));
+}
+
+#[test]
+fn coda_rows_that_do_not_fit_are_an_error() {
+    let manifest = std::fs::read_to_string(source_project().join("bitkodi.toml")).unwrap();
+    let row = "\"ㄹ\" = [4, 0]";
+    let line = manifest.lines().position(|l| l == row).unwrap() + 1;
+    // 7 rows leave none for the onset, the gap is at most 1, and ㅏ is no coda
+    for broken in ["\"ㄹ\" = [7, 0]", "\"ㄹ\" = 4", "\"ㄹ\" = [4, 2]", "\"ㅏ\" = [4, 0]"] {
+        fails(with("bitkodi.toml", &manifest.replace(row, broken)), &format!("bitkodi.toml:{line}: error"));
+    }
 }
 
 #[test]
@@ -195,4 +210,95 @@ fn check_tells_how_many_syllables_of_each_variant_cannot_be_read() {
     }
     // a pen of one pixel is not judged, which is not the same as none
     assert!(line("8").ends_with("unreadable not judged"), "{text}");
+}
+
+#[test]
+fn a_piece_label_can_ask_for_its_neighbours() {
+    let temp = Temp::new("beside");
+    copy_project(&temp.0);
+    let file = temp.0.join("overrides/8.yaff");
+    let glyphs = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        let checked = check_dir(&temp.0, &Default::default());
+        let (_, fonts) = checked.result.unwrap_or_else(|| panic!("{:?}", checked.diags));
+        let font = fonts.into_iter().find(|f| f.variant.id == "8").unwrap();
+        ["객", "각", "갹", "걱", "넉", "궉", "북"].map(|c| font.glyphs[c.chars().next().unwrap() as usize - 0xAC00].bitmap.text())
+    };
+    let plain = glyphs("");
+    // the final's box is 5x2 at the second column; six columns take in the margin on its right
+    let wide = glyphs("ㄱ.coda.6x2+ㅐ@8:\n    @@@@@@\n    .....@\n");
+    assert!(wide[0].ends_with(".######\n......#\n"), "{}", wide[0]);
+    assert_eq!(wide[1..], plain[1..]);
+    // the vowel's box is 2x4; the fifth row is the blank one above the final
+    let long = glyphs("ㅑ.vowel.2x5+ㄱㄴ@8:\n    @.\n    @@\n    @.\n    @@\n    @.\n");
+    assert_eq!(long[2].lines().nth(4), Some(".....#."), "{}", long[2]);
+    assert_eq!(long[..2], plain[..2]);
+    // the vowel's box is 2x4; a third column takes in the gap after the onset, here only after ㄱ
+    let near = glyphs("ㄱ+ㅓ.vowel.3x4+ㄱ@8:\n    .@.\n    @@.\n    .@.\n    .@.\n");
+    assert!(near[3].lines().take(4).all(|row| row.ends_with("#.")), "{}", near[3]);
+    assert_eq!(near[3].lines().nth(1).map(|row| &row[4..]), Some("##."), "{}", near[3]);
+    assert_eq!((&near[..3], &near[4]), (&plain[..3], &plain[4]));
+    // the same vowel inside another one, asked for by that one's name
+    let within = glyphs("ㄱ+ㅓ.vowel.3x4+ㅝ@8:\n    .@.\n    .@.\n    .@.\n    @@.\n");
+    assert_eq!(within[5].lines().nth(3).map(|row| &row[4..]), Some("##."), "{}", within[5]);
+    assert_eq!(within[..5], plain[..5]);
+    // the onset's box is 3x4 beside ㅐ; a fourth column takes in the gap before the vowel
+    let broad = glyphs("ㄱ.onset.4x4.side+ㅐㄱ@8:\n    @@@@\n    ...@\n    ...@\n    ..@.\n");
+    let left = |text: &str| text.lines().take(4).map(|row| row[..4].to_owned()).collect::<Vec<_>>();
+    assert_eq!(left(&broad[0]), ["####", "...#", "...#", "..#."], "{}", broad[0]);
+    assert!(left(&plain[0]).iter().all(|row| row.ends_with('.')), "{}", plain[0]);
+    assert_eq!(broad[1..], plain[1..]);
+    // over a final, an onset and the vowel under it each reach one row further down, and the final names the onset
+    let lowered = glyphs(
+        "ㅂ.onset.5x3.below+ㅜㄱ@8:\n    @...@\n    @@@@@\n    @...@\n\n\
+         ㅂ+ㅜ.vowel.7x3+ㄱ@8:\n    .......\n    @@@@@@@\n    ...@...\n\n\
+         ㅂ+ㄱ.coda.5x3+ㅜ@8:\n    .....\n    @@@@@\n    ....@\n",
+    );
+    assert_eq!(lowered[6], ".#...#.\n.#####.\n.#...#.\n#######\n...#...\n.#####.\n.....#.\n");
+    assert_eq!(lowered[..6], plain[..6]);
+}
+
+#[test]
+fn a_piece_label_can_ask_for_no_final() {
+    let temp = Temp::new("open");
+    copy_project(&temp.0);
+    let file = temp.0.join("overrides/8.yaff");
+    let glyphs = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        let checked = check_dir(&temp.0, &Default::default());
+        let (_, fonts) = checked.result.unwrap_or_else(|| panic!("{:?}", checked.diags));
+        let font = fonts.into_iter().find(|f| f.variant.id == "8").unwrap();
+        ["도", "독", "두"].map(|c| font.glyphs[c.chars().next().unwrap() as usize - 0xAC00].bitmap.text())
+    };
+    let plain = glyphs("");
+    // the vowel's box is 7x2 with a blank row above it; the third row reaches up to the onset
+    let touching = glyphs("ㅗ.vowel.7x3+ㅗ0@8:\n    ...@...\n    ...@...\n    @@@@@@@\n");
+    let rows: Vec<_> = touching[0].lines().collect();
+    assert_eq!(rows[4..], ["...#...", "...#...", "#######"], "{}", touching[0]);
+    assert_eq!(rows[..4], plain[0].lines().collect::<Vec<_>>()[..4]);
+    assert_eq!(plain[0].lines().nth(4), Some("......."), "{}", plain[0]);
+    assert_eq!(touching[1..], plain[1..]);
+}
+
+#[test]
+fn a_condition_that_cannot_hold_or_overlaps_is_an_error() {
+    let piece = |label: &str| format!("{label}:\n    @@@@@\n    ....@\n");
+    // a final stands beside vowels, a syllable has its neighbours already, and a condition names something
+    for label in [
+        "ㄱ.coda.5x2+ㄴ@8",
+        "ㄱ.coda.5x2+@8",
+        "각+ㅏ@8",
+        "ㅏ+ㄱ.coda.5x2@8",
+        "ㄱ+ㄱ.onset.5x2@8",
+        "+ㅓ.vowel.5x2@8",
+        "ㄳ+ㅓ.vowel.5x2@8",
+        "ㅏ.vowel.5x2+ㅃ@8",
+    ] {
+        fails(with("overrides/a.yaff", &piece(label)), "overrides/a.yaff:1: error");
+    }
+    let both = |a: &str, b: &str| piece(a) + "\n" + &piece(b);
+    fails(with("overrides/a.yaff", &both("ㄱ.coda.5x2+ㅏㅓ@8", "ㄱ.coda.5x2+ㅓㅣ@8")), "overrides/a.yaff:5: error");
+    passes(with("overrides/a.yaff", &both("ㄱ.coda.5x2+ㅏㅑ@8", "ㄱ.coda.5x2+ㅓㅣ@8")));
+    fails(with("overrides/a.yaff", &both("ㄱㅋ+ㅓ.vowel.5x2@8", "ㄱ+ㅓ.vowel.5x2+ㄴ@8")), "overrides/a.yaff:5: error");
+    passes(with("overrides/a.yaff", &both("ㄱ+ㅓ.vowel.5x2@8", "ㅋ+ㅓ.vowel.5x2@8")));
 }

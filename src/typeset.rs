@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::audit;
 use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, COUNTER, DISTINCT, LAST_RESORT, LOST, SHARE, TERMS};
-use crate::overrides::Target;
+use crate::overrides::{stands_beside, Override, Target};
 use crate::project::{Jamo, Project, Variant, CODAS, ONSETS, VOWELS};
 use crate::source::{Diag, Edge, Side, Stroke};
 use crate::ticks;
@@ -103,6 +103,14 @@ impl Form {
             Form::Vowel => "vowel",
         }
     }
+    /// the word for it in an override label
+    fn role(self) -> &'static str {
+        match self {
+            Form::Coda => "coda",
+            Form::Vowel => "vowel",
+            Form::Side | Form::Below => "onset",
+        }
+    }
     fn neighbor(self) -> Neighbor {
         match self {
             Form::Side | Form::Below => Neighbor::Below,
@@ -162,6 +170,8 @@ pub struct Pieces<'a> {
     hashes: HashMap<*const Jamo, u64>,
     /// penalty of all 19 onsets in one box
     onset_sums: HashMap<(Form, usize, usize), f64>,
+    /// hand drawn pieces of this variant that ask for certain neighbours
+    conditional: Vec<&'a Override>,
 }
 
 impl<'a> Pieces<'a> {
@@ -173,6 +183,10 @@ impl<'a> Pieces<'a> {
             made: HashMap::new(),
             hashes: project.jamo.values().map(|j| (std::ptr::from_ref(j), hash(j))).collect(),
             onset_sums: HashMap::new(),
+            conditional: (project.overrides.iter())
+                .filter(|o| o.variant.as_ref().is_none_or(|v| *v == variant.id))
+                .filter(|o| o.asks())
+                .collect(),
         }
     }
 
@@ -411,12 +425,45 @@ impl<'a> Pieces<'a> {
         self.made[&(jamo, form, w, h)].clone()
     }
 
-    fn piece(&self, jamo: char, form: Form, w: usize, h: usize, candidates: Vec<Candidate>) -> Arc<Piece> {
-        let role = match form {
-            Form::Coda => "coda",
-            Form::Vowel => "vowel",
-            Form::Side | Form::Below => "onset",
+    /// The hand drawn piece that this onset, vowel and final ask for in box `r`, and where it goes. It
+    /// may take up to `spare` blank columns to the left or right and blank rows above or below; the largest wins.
+    fn conditional(&self, piece: &Piece, r: Rect, spare: Spare, onset: char, (vowel, coda): VowelCoda) -> Option<(Rect, Arc<Piece>)> {
+        let fits = |o: &&&Override| match &o.target {
+            Target::Piece {
+                jamo,
+                role,
+                width,
+                height,
+                form,
+                beside,
+                after,
+            } => {
+                (*jamo, role.as_str()) == (piece.jamo, piece.form.role())
+                    && (r.w..=r.w + spare.left + spare.right).contains(width)
+                    && (r.h..=r.h + spare.above + spare.below).contains(height)
+                    && form.as_ref().is_none_or(|f| f == piece.form.name())
+                    && stands_beside(beside, vowel, coda)
+                    && (after.is_empty() || after.contains(&onset))
+            }
+            Target::Syllable(_) => false,
         };
+        let found = self.conditional.iter().filter(fits).max_by_key(|o| (o.bitmap.width * o.bitmap.height(), o.narrowness()))?;
+        let (w, h) = (found.bitmap.width, found.bitmap.height());
+        let drawn = Piece {
+            jamo: piece.jamo,
+            form: piece.form,
+            width: w,
+            height: h,
+            candidates: piece.candidates.clone(),
+            replaced: Some((found.bitmap.clone(), found.file.clone(), found.line)),
+        };
+        let x = r.x - (w - r.w).min(spare.left);
+        let y = r.y - (h - r.h).min(spare.above);
+        Some((Rect { x, y, w, h }, Arc::new(drawn)))
+    }
+
+    fn piece(&self, jamo: char, form: Form, w: usize, h: usize, candidates: Vec<Candidate>) -> Arc<Piece> {
+        let role = form.role();
         let replaced = self
             .project
             .overrides
@@ -429,7 +476,8 @@ impl<'a> Pieces<'a> {
                     width,
                     height,
                     form: f,
-                } => (*j, r.as_str(), *width, *height) == (jamo, role, w, h) && f.as_ref().is_none_or(|f| f == form.name()),
+                    ..
+                } => !o.asks() && (*j, r.as_str(), *width, *height) == (jamo, role, w, h) && f.as_ref().is_none_or(|f| f == form.name()),
                 Target::Syllable(_) => false,
             })
             .max_by_key(|o| o.narrowness())
@@ -545,13 +593,31 @@ fn stages(project: &Project, vowel: char, coda: Option<char>) -> [Option<char>; 
     [coda, Some(v[0]), v.get(1).copied()]
 }
 
+/// The vowel and coda that [`stages`] was made from.
+fn vowel_coda(project: &Project, [coda, first, second]: [Option<char>; 3]) -> VowelCoda {
+    let first = first.expect("a syllable has a vowel");
+    let vowel = second.map_or(first, |second| {
+        let made = project.compound.iter().find(|(_, parts)| **parts == (first, second));
+        *made.expect("two vowel parts come from a compound").0
+    });
+    (vowel, coda)
+}
+
+/// The blank columns and rows around a box that a hand drawn piece may take.
+struct Spare {
+    left: usize,
+    right: usize,
+    above: usize,
+    below: usize,
+}
+
 /// What the sources say about the parts of one vowel and coda, whatever frame is tried.
 struct Layout {
     sides: [Option<Side>; 3],
     /// side margin of the parts stacked with a vowel that only lies below
     margin: usize,
-    /// left margin of the coda
-    coda_left: usize,
+    /// left and right margin of the coda
+    coda: (usize, usize),
 }
 
 impl Layout {
@@ -564,14 +630,18 @@ impl Layout {
             false => 0,
         };
         // the coda keeps its own side margin when nothing narrows the syllable
-        let coda_left = match (margin, stages[0]) {
-            (0, Some(coda)) => inset(project.rest(coda)[0]),
-            _ => margin,
+        let coda = match (margin, stages[0]) {
+            (0, Some(coda)) => match (inset(project.rest(coda)[0]), variant.centered_coda) {
+                (own, false) => (own, 0),
+                (own, true) if project.cluster.contains_key(&coda) => (0, own),
+                (own, true) => (own, own),
+            },
+            _ => (margin, margin),
         };
         Layout {
             sides: stages.map(|j| j.map(|j| project.side(j))),
             margin,
-            coda_left,
+            coda,
         }
     }
 }
@@ -586,8 +656,9 @@ fn boxes(variant: &Variant, layout: &Layout, f: Frame) -> Option<([Option<Rect>;
         let Some(toward) = toward else { continue };
         let (mut a, left_over) = place(rest, toward, f[i].0, f[i].1)?;
         if i == 0 {
-            a.x += layout.coda_left;
-            a.w = a.w.checked_sub(layout.coda_left + side)?;
+            let (left, right) = layout.coda;
+            a.x += left;
+            a.w = a.w.checked_sub(left + right).filter(|w| *w > 0)?;
         }
         rest = left_over;
         placed[i] = Some(a);
@@ -651,9 +722,41 @@ fn compose(pieces: &mut Pieces, onset: char, stages: [Option<char>; 3], frame: F
         .into_iter()
         .zip(placed)
         .enumerate()
-        .filter_map(|(i, (j, r))| Some((j?, if i == 0 { Form::Coda } else { Form::Vowel }, r?)));
-    for (jamo, form, r) in before.chain([(onset, onset_form(project, stages), onset_box)]) {
-        let piece = pieces.get(jamo, form, r.w, r.h);
+        .filter_map(|(i, (j, r))| Some((j?, if i == 0 { Form::Coda } else { Form::Vowel }, r?, frame[i].1)));
+    for (jamo, form, r, gap) in before.chain([(onset, onset_form(project, stages), onset_box, 0)]) {
+        let mut r = r;
+        let mut piece = pieces.get(jamo, form, r.w, r.h);
+        if !pieces.conditional.is_empty() {
+            let none = Spare {
+                left: 0,
+                right: 0,
+                above: 0,
+                below: 0,
+            };
+            let spare = match form {
+                Form::Coda => Spare { right: layout.coda.1, ..none },
+                // these stand right on the gap above the coda, and right on the one after what is left of them
+                Form::Vowel if project.side(jamo) == Side::Right => Spare {
+                    left: frame[1].1,
+                    below: frame[0].1,
+                    ..none
+                },
+                Form::Side => Spare {
+                    right: frame[1].1,
+                    below: frame[0].1,
+                    ..none
+                },
+                // a taller onset pushes the vowel under it down a row, and that the coda; the pieces
+                // below it have to be drawn with that row blank
+                Form::Below | Form::Vowel if stages[0].is_some() => Spare { below: 1, ..none },
+                // with no final under it, it rises through the gap to the onset instead
+                Form::Vowel => Spare { above: gap, ..none },
+                _ => none,
+            };
+            if let Some(found) = pieces.conditional(&piece, r, spare, onset, vowel_coda(project, stages)) {
+                (r, piece) = found;
+            }
+        }
         bitmap.blit(piece.bitmap().ok_or(Some((jamo, r)))?, r.x, r.y);
         if piece.replaced.is_none() {
             let best = &piece.candidates[0];
@@ -662,14 +765,14 @@ fn compose(pieces: &mut Pieces, onset: char, stages: [Option<char>; 3], frame: F
         }
         parts.push((r, piece));
     }
-    if variant.iyagi_corner {
-        round_corners(&mut bitmap, &corners.0, &corners.1);
+    if variant.beak {
+        draw_beaks(&mut bitmap, &corners.0, &corners.1);
     }
     Ok(Composed { bitmap, parts })
 }
 
-/// The iyagi paint style: a pixel more left of each top-left corner, the bottom-left ones gone.
-fn round_corners(bitmap: &mut Bitmap, top_left: &[(usize, usize)], bottom_left: &[(usize, usize)]) {
+/// Beaks: a pixel more left of each top-left corner, the bottom-left ones gone.
+fn draw_beaks(bitmap: &mut Bitmap, top_left: &[(usize, usize)], bottom_left: &[(usize, usize)]) {
     for &(x, y) in top_left {
         if x >= 1 && (x < 2 || !bitmap.get(x - 2, y)) {
             bitmap.set(x - 1, y);
@@ -813,7 +916,7 @@ struct Shared {
     thinned: usize,
     /// whether the side strokes of a vowel show with the piece alone in its box
     shows: bool,
-    /// a corner in the box's second column: the paint style looks left of the box for it
+    /// a corner in the box's second column: its beak looks left of the box
     edge: bool,
 }
 
@@ -851,7 +954,7 @@ impl Screen {
                 Shared::of(project, variant, pieces.get(jamo, form, r.w, r.h), r)
             }))?;
             // the box of a vowel holds that vowel's ink only, so its strokes can be judged alone,
-            // unless the paint style could differ there: a part right of it can grow a pixel into
+            // unless a beak could differ there: a part right of it can grow a pixel into
             // the box, and `edge` looks left of it
             if !shared.shows && !(shared.edge && r.x >= 1) {
                 let near = |o: Rect| o.x <= r.x + r.w && r.x < o.x + o.w && o.y < r.y + r.h && r.y < o.y + o.h;
@@ -877,12 +980,12 @@ impl Shared {
         let corners = piece.replaced.is_none().then(|| &piece.candidates[0]);
         let mut own = Bitmap::new(variant.draw.0, variant.draw.1);
         own.blit(bitmap, r.x, r.y);
-        if let Some(best) = corners.filter(|_| variant.iyagi_corner) {
+        if let Some(best) = corners.filter(|_| variant.beak) {
             let at = |list: &[(usize, usize)]| list.iter().map(|p| (p.0 + r.x, p.1 + r.y)).collect::<Vec<_>>();
-            round_corners(&mut own, &at(&best.top_left), &at(&best.bottom_left));
+            draw_beaks(&mut own, &at(&best.top_left), &at(&best.bottom_left));
         }
         let shows = piece.form != Form::Vowel || ticks::shortest(project, piece.jamo, r, &own).is_none_or(|n| n >= ticks::LEAST);
-        let edge = variant.iyagi_corner && corners.is_some_and(|best| best.top_left.iter().any(|p| p.0 == 1));
+        let edge = variant.beak && corners.is_some_and(|best| best.top_left.iter().any(|p| p.0 == 1));
         let part = [(r, piece)];
         Some(Shared {
             unreadable: audit::unreadable(&part),
@@ -899,7 +1002,7 @@ fn syllables_of(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame) ->
 }
 
 /// Pixel edges along which the inks of two parts of a syllable meet, for every two of onset,
-/// vertical vowel, horizontal vowel and coda. A pixel the paint style adds outside every box belongs
+/// vertical vowel, horizontal vowel and coda. A beak outside every box belongs
 /// to the part on its right, whose corner it grew from.
 fn contacts(project: &Project, syllable: &Composed) -> [u32; 6] {
     let role = |p: &Piece| match p.form {
@@ -1067,12 +1170,16 @@ fn rank_frames(pieces: &mut Pieces, stages: [Option<char>; 3]) -> Vec<Ranked> {
     let variant = pieces.variant;
     let pen = variant.pen;
     let big = variant.draw.0 / 8;
+    let form = onset_form(project, stages);
     // only sizes near the preferred share are worth trying, wider gaps first
     let options: Vec<Vec<(usize, usize)>> = stages
         .into_iter()
         .enumerate()
         .map(|(i, jamo)| {
             let Some(jamo) = jamo else { return vec![(0, 0)] };
+            if let Some(&rows) = variant.coda_rows.get(&jamo).filter(|_| i == 0 && form == Form::Side) {
+                return vec![rows];
+            }
             let (of, min) = extent(variant, project.side(jamo));
             let want = (wanted(project, jamo) * of as f64).round() as usize;
             let spread = if i == 0 { 2 * big } else { big + 1 };
@@ -1081,7 +1188,6 @@ fn rank_frames(pieces: &mut Pieces, stages: [Option<char>; 3]) -> Vec<Ranked> {
             sizes.flat_map(|size| (pen.min_gap..=pen.gap).rev().map(move |gap| (size, gap))).collect()
         })
         .collect();
-    let form = onset_form(project, stages);
     let layout = Layout::new(project, variant, stages);
     let penalties: Vec<Vec<f64>> = stages
         .into_iter()
