@@ -17,7 +17,15 @@ pub struct Checked {
 }
 
 pub fn check_files(files: &project::Files, prefix: &str, cache: &Cache) -> Checked {
-    let (project, mut diags) = project::load(files, prefix);
+    check_loaded(files, project::load(files, prefix), prefix, cache)
+}
+
+/// The comparison base of `review`, which may be older than the ASCII ([`project::load_base`]).
+pub fn check_base(files: &project::Files, prefix: &str, cache: &Cache) -> Checked {
+    check_loaded(files, project::load_base(files, prefix), prefix, cache)
+}
+
+fn check_loaded(files: &project::Files, (project, mut diags): (Option<project::Project>, Vec<Diag>), prefix: &str, cache: &Cache) -> Checked {
     let Some(project) = project else {
         return Checked {
             diags,

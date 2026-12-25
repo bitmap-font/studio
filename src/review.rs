@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 
-use crate::check::{check_files, lowest};
+use crate::check::{check_base, lowest};
 use crate::engine::{Bitmap, TERMS};
 use crate::latin::{self, Set};
 use crate::project::{self, Project};
@@ -63,23 +63,28 @@ fn set(font: &Font, half: bool) -> &Set {
 }
 
 fn character(font: &Font, base: &Font, half: bool, c: char) -> Value {
-    let picture = |f: &Font| hashes(latin::picture_rows(set(f, half), set(f, half).get(c)));
+    // a set is empty in a revision older than the ASCII
+    let picture = |f: &Font| {
+        let set = set(f, half);
+        (!set.chars.is_empty()).then(|| hashes(latin::picture_rows(set, set.get(c))))
+    };
     json!({"c": c.to_string(), "before": picture(base), "after": picture(font)})
 }
 
 /// Every character and ligature of one width, each ligature also as its characters typed apart.
 fn ascii(font: &Font, base: &Font, half: bool) -> Value {
     let now = set(font, half);
-    // the base passed the same check, so it has the same ligatures in the same order
+    // a base with ASCII passed the same check, so it has the same ligatures in the same order
     let ligatures: Vec<Value> = now
         .ligatures
         .iter()
-        .zip(&set(base, half).ligatures)
-        .map(|(art, old)| {
+        .enumerate()
+        .map(|(i, art)| {
+            let old = set(base, half).ligatures.get(i);
             let apart: Vec<String> = now.compose(&art.text).iter().map(|r| r.iter().map(|&on| if on { '#' } else { '.' }).collect()).collect();
             json!({
                 "c": art.text, "apart": apart,
-                "before": hashes(latin::picture_rows(set(base, half), old)),
+                "before": old.map(|old| hashes(latin::picture_rows(set(base, half), old))),
                 "after": hashes(latin::picture_rows(now, art)),
             })
         })
@@ -229,6 +234,7 @@ fn api(state: &State, path: &str, query: &HashMap<String, String>) -> Option<Val
         "/api/glyph" => glyph_json(project, font, base, index(query.get("c")?.chars().next()?)?),
         _ => return None,
     };
+    out["baseAscii"] = state.base.1.iter().any(|f| !f.latin.half.chars.is_empty()).into();
     out["version"] = state.version.into();
     out["diags"] = diags(&state.diags);
     out["rebuildMs"] = json!(state.rebuild_ms as u64);
@@ -324,7 +330,7 @@ impl Review {
         let cache = Arc::new(Cache::default());
         let failed = |what: &str, list: &[Diag]| format!("{what} does not build:\n{}", list.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"));
         let files = project::read_git(&dir, base).map_err(|d| d.to_string())?;
-        let checked = check_files(&files, &format!("{base}:"), &cache);
+        let checked = check_base(&files, &format!("{base}:"), &cache);
         let base_built: Built = Arc::new(checked.result.ok_or_else(|| failed(&format!("base {base}"), &checked.diags))?);
         let checked = crate::check::check_dir(&dir, &cache);
         // a broken working copy still opens: the page shows the error over the base glyphs

@@ -8,7 +8,8 @@
   aside { border-left: 1px solid #ccc; }
   header > * { margin-right: 8px; }
   #errors { background: #fee; color: #900; padding: 8px; white-space: pre-wrap; font-family: monospace; }
-  #errors:empty { display: none; }
+  #errors:empty, #notice:empty { display: none; }
+  #notice { background: #ffd; padding: 8px; }
   .grid { display: flex; flex-wrap: wrap; gap: 10px; }
   .cell { border: 1px solid #ddd; padding: 4px; cursor: pointer; text-align: center; font: inherit; background: none; }
   .cell.changed { border-color: #c60; }
@@ -30,6 +31,7 @@
     <span id="status"></span>
   </header>
   <div id="errors"></div>
+  <div id="notice"></div>
   <div id="list" class="grid"></div>
 </main>
 <aside id="detail">글자를 누르면 쓴 조각과 점수가 보입니다.</aside>
@@ -58,7 +60,7 @@ function draw(rows, scale) {
 
 function cell(glyph) {
   if (!glyph.after) return el("span", glyph.c, "cell");
-  const differs = glyph.before.join() !== glyph.after.join();
+  const differs = glyph.before !== null && glyph.before.join() !== glyph.after.join();
   const b = el("button", undefined, differs ? "cell changed" : "cell");
   if (differs) b.append(draw(glyph.before, 4), "→");
   const scored = glyph.score !== undefined;
@@ -85,6 +87,7 @@ async function refresh() {
   const state = await get("/api/state");
   if (!$("variant").options.length) $("variant").append(...state.variants.map((v) => new Option(v, v)));
   diagnostics(state.diags);
+  $("notice").textContent = state.baseAscii ? "" : "비교 base에는 ASCII가 없습니다. ASCII는 지금 그림만 보이고, 전후 비교는 한글만 합니다.";
   let glyphs = state.changed;
   if (view === "low") glyphs = (await get("/api/low")).glyphs;
   let shown = null;

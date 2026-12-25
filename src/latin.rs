@@ -119,7 +119,7 @@ pub fn line(font: &Font, half: bool, text: &str) -> Vec<String> {
     let set = if half { &font.latin.half } else { &font.latin.proportional };
     let mut rows = vec![String::new(); font.variant.draw.1];
     for c in text.chars() {
-        let glyph = if (' '..='~').contains(&c) {
+        let glyph = if (' '..='~').contains(&c) && !set.chars.is_empty() {
             picture_rows(set, set.get(c))
         } else if ('가'..='힣').contains(&c) {
             let gap = ".".repeat(font.variant.cell.0 - font.variant.draw.0);

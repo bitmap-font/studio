@@ -4,11 +4,12 @@ mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bitkodi::review::Review;
-use common::{copy_project, Temp, BIN};
+use common::{copy_latin, copy_project, run, source_project, Temp, BIN};
 use serde_json::Value;
 
 struct Server(Child);
@@ -43,23 +44,28 @@ fn next_event(events: &mut impl BufRead) -> u64 {
     }
 }
 
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+fn commit(dir: &Path) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "base"]);
+}
+
 /// A copy of the project committed as the comparison base.
 fn committed_project() -> Temp {
     let temp = Temp::new("review");
     copy_project(&temp.0);
-    let git = |args: &[&str]| {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(&temp.0)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?}");
-    };
-    git(&["init", "-q"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-qm", "base"]);
+    git(&temp.0, &["init", "-q"]);
+    commit(&temp.0);
     temp
 }
 
@@ -198,4 +204,59 @@ fn both_widths_and_the_ligatures_are_shown_and_follow_a_save() {
     };
     assert_eq!(changed("proportional"), ["."]);
     assert!(changed("half").is_empty());
+}
+
+#[test]
+fn a_base_older_than_the_ascii_still_compares_the_syllables() {
+    let temp = committed_project();
+    std::fs::remove_dir_all(temp.0.join("latin")).unwrap();
+    commit(&temp.0);
+    copy_latin(&source_project(), &temp.0);
+    let review = Review::open(&temp.0, "HEAD").unwrap();
+    let get = |target: &str| review.get(target).unwrap();
+
+    let state = get("/api/state");
+    assert_eq!((&state["baseAscii"], &state["changedTotal"]), (&false.into(), &0.into()));
+    let text = get("/api/text?v=8&t=%EA%B0%80a");
+    let (syllable, a) = (&text["glyphs"][0], &text["glyphs"][1]);
+    assert!(syllable["before"].is_array() && syllable["before"] == syllable["after"]);
+    assert!(a["before"].is_null() && a["after"].is_array(), "{a}");
+    let ascii = get("/api/ascii?v=8");
+    for (list, length) in [("characters", 95), ("ligatures", 21)] {
+        let list = ascii["half"][list].as_array().unwrap();
+        assert_eq!(list.len(), length);
+        assert!(list.iter().all(|c| c["before"].is_null() && c["after"].is_array()));
+    }
+
+    // opened on a working copy that fails, the page shows the base: no ASCII on either side
+    std::fs::remove_dir_all(temp.0.join("latin")).unwrap();
+    let broken = Review::open(&temp.0, "HEAD").unwrap();
+    let get = |target: &str| broken.get(target).unwrap();
+    assert!(get("/api/state")["diags"].to_string().contains("missing: every variant draws ASCII"));
+    assert_eq!(get("/api/text?v=8&t=%EA%B0%80a")["line"], get("/api/text?v=8&t=%EA%B0%80")["line"]);
+    let characters = get("/api/ascii?v=8")["half"]["characters"].clone();
+    assert!(characters.as_array().unwrap().iter().all(|c| c["before"].is_null() && c["after"].is_null()));
+}
+
+#[test]
+fn ascii_missing_from_the_working_copy_or_half_missing_from_the_base_is_refused() {
+    let temp = committed_project();
+    let review = Review::open(&temp.0, "HEAD").unwrap();
+    assert_eq!(review.get("/api/state").unwrap()["baseAscii"], true);
+    std::fs::remove_dir_all(temp.0.join("latin")).unwrap();
+    review.reload();
+    let diags = review.get("/api/state").unwrap()["diags"].to_string();
+    assert!(diags.contains("missing: every variant draws ASCII"), "{diags}");
+    let out = temp.0.join("out");
+    for args in [&["check"][..], &["build", "--out", out.to_str().unwrap()]] {
+        let result = run(&[&[args[0], temp.0.to_str().unwrap()], &args[1..]].concat());
+        assert_eq!(result.status.code(), Some(1), "{args:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("latin/8/half.yaff:1: error: missing"), "{args:?}");
+    }
+
+    copy_latin(&source_project(), &temp.0);
+    std::fs::remove_file(temp.0.join("latin/8/half.yaff")).unwrap();
+    commit(&temp.0);
+    let error = Review::open(&temp.0, "HEAD").err().unwrap();
+    assert!(error.contains("latin/8/half.yaff:1: error: missing"), "{error}");
 }

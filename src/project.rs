@@ -145,6 +145,16 @@ fn manifest_line(text: &str, needle: &str) -> usize {
 
 /// Parses every file, collecting all diagnostics. `prefix` is prepended to file names in them.
 pub fn load(files: &Files, prefix: &str) -> (Option<Project>, Vec<Diag>) {
+    load_as(files, prefix, false)
+}
+
+/// [`load`] for the comparison base of `review`: a revision older than the ASCII has no `latin/` at
+/// all and gets empty sets. One that has some of it is held to all of it.
+pub fn load_base(files: &Files, prefix: &str) -> (Option<Project>, Vec<Diag>) {
+    load_as(files, prefix, !files.keys().any(|k| k.starts_with("latin/")))
+}
+
+fn load_as(files: &Files, prefix: &str, without_ascii: bool) -> (Option<Project>, Vec<Diag>) {
     let mut diags = Vec::new();
     let manifest_name = format!("{prefix}bitkodi.toml");
     let text = files.get("bitkodi.toml").map(String::as_str).unwrap_or_default();
@@ -193,7 +203,11 @@ pub fn load(files: &Files, prefix: &str) -> (Option<Project>, Vec<Diag>) {
         return (None, diags);
     };
 
-    project.latin = latin::load(files, prefix, &project.variants, &mut diags);
+    project.latin = if without_ascii {
+        project.variants.iter().map(|v| (v.id.clone(), Arc::default())).collect()
+    } else {
+        latin::load(files, prefix, &project.variants, &mut diags)
+    };
 
     // every jamo a syllable can ask for must exist, directly or as a cluster of existing ones
     let present = |c: char| files.keys().any(|k| *k == format!("consonant/{c}.stroke") || *k == format!("vowel/{c}.stroke"));
