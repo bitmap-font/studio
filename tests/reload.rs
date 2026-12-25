@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use bitkodi::review::Review;
-use common::{copy_project, source_project, Temp};
+use common::{copy_latin, copy_project, source_project, Temp};
 use serde_json::Value;
 
 /// A copy of the project at `from` as it is now, committed, so that it can be opened.
@@ -20,6 +20,7 @@ fn committed(from: &Path) -> Temp {
         }
     }
     std::fs::copy(from.join("bitkodi.toml"), temp.0.join("bitkodi.toml")).unwrap();
+    copy_latin(from, &temp.0);
     for args in [&["init", "-q"][..], &["add", "-A"], &["commit", "-qm", "base"]] {
         let status = Command::new("git")
             .arg("-C")
