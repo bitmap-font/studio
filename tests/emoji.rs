@@ -1,0 +1,407 @@
+//! Emoji: the pictures that come out of FreeType (COLR) and of the SVG documents are the PNGs, and
+//! HarfBuzz reaches them through cmap 12 and 14 and the ligatures.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use bitkodi::check::check_dir;
+use bitkodi::emoji::Picture;
+use common::{copy_project, run, source_project, Temp};
+use freetype::face::LoadFlag;
+use harfbuzz_sys as hb;
+
+extern "C" {
+    // hb-ot-color.h, missing from the bindings
+    fn hb_ot_color_glyph_reference_svg(face: *mut hb::hb_face_t, glyph: u32) -> *mut hb::hb_blob_t;
+}
+
+type Rgb = [u8; 3];
+/// rows of pixels, `None` transparent
+type Image = Vec<Vec<Option<Rgb>>>;
+
+const COLOURS: [(u8, Rgb); 5] = [(b'r', [220, 20, 40]), (b'g', [0, 160, 60]), (b'b', [10, 60, 230]), (b'y', [250, 200, 0]), (b'k', [1, 2, 3])];
+
+/// A picture unlike that of any other `seed`, with several colours, holes and diagonal neighbours.
+fn picture(size: usize, seed: usize) -> Image {
+    (0..size)
+        .map(|y| {
+            (0..size)
+                .map(|x| {
+                    let v = (x * x + 3 * y + x * y * (seed + 1) + seed) % 7;
+                    COLOURS.get(v).map(|c| c.1)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn write_png(path: &Path, image: &Image) {
+    let (w, h) = (image[0].len() as u32, image.len() as u32);
+    let data: Vec<u8> = image.iter().flatten().flat_map(|p| p.map_or([9, 9, 9, 0], |[r, g, b]| [r, g, b, 255])).collect();
+    let mut encoder = png::Encoder::new(std::fs::File::create(path).unwrap(), w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().unwrap().write_image_data(&data).unwrap();
+}
+
+/// Drawn in both sizes. U+1F469 and U+1F467 are left out: the family needs them without a picture.
+const NAMES: [&str; 15] = [
+    "1f600",
+    "2764-fe0f",
+    "1f44d",
+    "1f44d-1f3fd",
+    "1f3fd",
+    "1f1f0",
+    "1f1f7",
+    "1f1f0-1f1f7",
+    "1f468",
+    "1f468-200d-1f469-200d-1f467",
+    "31-fe0f-20e3",
+    "2764-fe0f-200d-1f525",
+    "1f3f3-fe0f-200d-1f308",
+    "2640",
+    "1f3c3-200d-2640-fe0f",
+];
+/// drawn in 14x14 only
+const ONE_SIZE: &str = "1f680";
+
+fn project(tag: &str) -> Temp {
+    let temp = Temp::new(tag);
+    copy_project(&temp.0);
+    for size in [14, 7] {
+        let folder = temp.0.join(format!("emoji/{size}x{size}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        for (seed, name) in NAMES.iter().enumerate() {
+            write_png(&folder.join(format!("{name}.png")), &picture(size, seed));
+        }
+    }
+    write_png(&temp.0.join(format!("emoji/14x14/{ONE_SIZE}.png")), &picture(14, NAMES.len()));
+    temp
+}
+
+/// The picture a variant shows: 7x7 doubled in `8x2`.
+fn expected(variant: &str, name: &str) -> Image {
+    let size = if variant == "16" { 14 } else { 7 };
+    let seed = NAMES.iter().position(|&n| n == name).unwrap_or(NAMES.len());
+    let factor = if variant == "8x2" { 2 } else { 1 };
+    let small = picture(size, seed);
+    (0..size * factor).map(|y| (0..size * factor).map(|x| small[y / factor][x / factor]).collect()).collect()
+}
+
+struct Shaper {
+    blob: *mut hb::hb_blob_t,
+    face: *mut hb::hb_face_t,
+    font: *mut hb::hb_font_t,
+    _file: Vec<u8>,
+}
+
+impl Shaper {
+    fn new(file: Vec<u8>) -> Shaper {
+        unsafe {
+            let blob = hb::hb_blob_create(file.as_ptr().cast(), file.len() as u32, hb::HB_MEMORY_MODE_READONLY, std::ptr::null_mut(), None);
+            let face = hb::hb_face_create(blob, 0);
+            let font = hb::hb_font_create(face);
+            Shaper { blob, face, font, _file: file }
+        }
+    }
+
+    /// (glyph, advance) pairs
+    fn shape(&self, text: &str) -> Vec<(u32, i32)> {
+        unsafe {
+            let buffer = hb::hb_buffer_create();
+            hb::hb_buffer_add_utf8(buffer, text.as_ptr().cast(), text.len() as i32, 0, text.len() as i32);
+            hb::hb_buffer_guess_segment_properties(buffer);
+            hb::hb_shape(self.font, buffer, std::ptr::null(), 0);
+            let mut n = 0;
+            let infos = std::slice::from_raw_parts(hb::hb_buffer_get_glyph_infos(buffer, &mut n), n as usize);
+            let positions = std::slice::from_raw_parts(hb::hb_buffer_get_glyph_positions(buffer, &mut n), n as usize);
+            let out = infos.iter().zip(positions).map(|(i, p)| (i.codepoint, p.x_advance)).collect();
+            hb::hb_buffer_destroy(buffer);
+            out
+        }
+    }
+
+    /// The one glyph the text becomes, as wide as a syllable.
+    fn glyph(&self, text: &str) -> u32 {
+        let shaped = self.shape(text);
+        assert_eq!(shaped.len(), 1, "{text:?} shapes to {shaped:?}");
+        assert_ne!(shaped[0].0, 0, "{text:?} is .notdef");
+        assert_eq!(shaped[0].1, self.shape("가")[0].1, "advance of {text:?}");
+        shaped[0].0
+    }
+
+    fn svg(&self, glyph: u32) -> String {
+        unsafe {
+            let blob = hb_ot_color_glyph_reference_svg(self.face, glyph);
+            let mut length = 0;
+            let data = hb::hb_blob_get_data(blob, &mut length);
+            let text = match length {
+                0 => String::new(),
+                _ => std::str::from_utf8(std::slice::from_raw_parts(data.cast::<u8>(), length as usize)).unwrap().to_string(),
+            };
+            hb::hb_blob_destroy(blob);
+            text
+        }
+    }
+}
+
+impl Drop for Shaper {
+    fn drop(&mut self) {
+        unsafe {
+            hb::hb_font_destroy(self.font);
+            hb::hb_face_destroy(self.face);
+            hb::hb_blob_destroy(self.blob);
+        }
+    }
+}
+
+/// FreeType's picture of a glyph, COLR layers composited, as (column, row from the ascent, BGRA).
+fn freetype_pixels(face: &freetype::Face, glyph: u32, ascent: i32) -> Vec<(i32, i32, [u8; 4])> {
+    face.load_glyph(glyph, LoadFlag::RENDER | LoadFlag::COLOR | LoadFlag::NO_HINTING).unwrap();
+    let slot = face.glyph();
+    let bitmap = slot.bitmap();
+    let colour = matches!(bitmap.pixel_mode().unwrap(), freetype::bitmap::PixelMode::Bgra);
+    let mut out = Vec::new();
+    for row in 0..bitmap.rows() {
+        for col in 0..bitmap.width() {
+            let at = (row * bitmap.pitch() + col * if colour { 4 } else { 1 }) as usize;
+            let pixel = match colour {
+                true => bitmap.buffer()[at..at + 4].try_into().unwrap(),
+                // a glyph without layers is painted in the text colour, black here
+                false => [0, 0, 0, bitmap.buffer()[at]],
+            };
+            if pixel[3] != 0 {
+                out.push((slot.bitmap_left() + col, ascent - slot.bitmap_top() + row, pixel));
+            }
+        }
+    }
+    out
+}
+
+fn freetype_image(face: &freetype::Face, glyph: u32, side: usize) -> Image {
+    let mut image: Image = vec![vec![None; side]; side];
+    for (x, y, [b, g, r, a]) in freetype_pixels(face, glyph, side as i32) {
+        assert_eq!(a, 255, "pixel ({x}, {y}) is partly covered");
+        image[y as usize][x as usize] = Some([r, g, b]);
+    }
+    image
+}
+
+/// (colour, contours) of every `<path>`, in painting order, in font units with y down.
+type Path2 = (Rgb, Vec<Vec<(i32, i32)>>);
+
+fn paths(svg: &str) -> Vec<Path2> {
+    svg.split("<path fill=\"#")
+        .skip(1)
+        .map(|p| {
+            let rgb = [0, 2, 4].map(|i| u8::from_str_radix(&p[i..i + 2], 16).unwrap());
+            let d = p.split("d=\"").nth(1).unwrap().split('"').next().unwrap();
+            let contours = d
+                .split_terminator('Z')
+                .map(|contour| {
+                    let numbers: Vec<i32> = contour.split(['M', 'L', ' ']).filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
+                    numbers.chunks(2).map(|c| (c[0], c[1])).collect()
+                })
+                .collect();
+            (rgb, contours)
+        })
+        .collect()
+}
+
+/// Nonzero winding at a point, as SVG fills by default.
+fn inside(contours: &[Vec<(i32, i32)>], x: f64, y: f64) -> bool {
+    let mut winding = 0;
+    for c in contours {
+        for i in 0..c.len() {
+            let (a, b) = (c[i], c[(i + 1) % c.len()]);
+            let (ax, ay, bx, by) = (a.0 as f64, a.1 as f64, b.0 as f64, b.1 as f64);
+            if (ay <= y) != (by <= y) && ax + (y - ay) / (by - ay) * (bx - ax) > x {
+                winding += if by > ay { 1 } else { -1 };
+            }
+        }
+    }
+    winding != 0
+}
+
+#[test]
+fn colr_and_svg_draw_the_pictures_and_shaping_reaches_them() {
+    let temp = project("emoji");
+    let dirs = [Temp::new("emoji-a"), Temp::new("emoji-b")];
+    for dir in &dirs {
+        let result = run(&["build", temp.0.to_str().unwrap(), "--out", dir.0.to_str().unwrap()]);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    }
+    let library = freetype::Library::init().unwrap();
+    let cases = [
+        ("\u{1F600}", "1f600"),
+        ("\u{1F600}\u{FE0F}", "1f600"),
+        ("\u{2764}\u{FE0F}", "2764-fe0f"),
+        ("\u{1F44D}", "1f44d"),
+        ("\u{1F44D}\u{1F3FD}", "1f44d-1f3fd"),
+        ("\u{1F1F0}\u{1F1F7}", "1f1f0-1f1f7"),
+        ("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "1f468-200d-1f469-200d-1f467"),
+        ("1\u{FE0F}\u{20E3}", "31-fe0f-20e3"),
+        ("1\u{20E3}", "31-fe0f-20e3"),
+        ("\u{2764}\u{FE0F}\u{200D}\u{1F525}", "2764-fe0f-200d-1f525"),
+        ("\u{2764}\u{200D}\u{1F525}", "2764-fe0f-200d-1f525"),
+        ("\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}", "1f3f3-fe0f-200d-1f308"),
+        ("\u{1F3C3}\u{200D}\u{2640}\u{FE0F}", "1f3c3-200d-2640-fe0f"),
+    ];
+    for (variant, side, cell) in [("8", 7, 8), ("8x2", 14, 16), ("16", 14, 16)] {
+        let name = format!("Bitkodi-{variant}.ttf");
+        let file = std::fs::read(dirs[0].0.join(&name)).unwrap();
+        assert_eq!(file, std::fs::read(dirs[1].0.join(&name)).unwrap(), "{name} differs between two builds");
+        let face = library.new_memory_face(file.clone(), 0).unwrap();
+        face.set_pixel_sizes(0, cell).unwrap();
+        let shaper = Shaper::new(file);
+        let unit = 1024 / cell as i32;
+
+        for (text, emoji) in cases {
+            let glyph = shaper.glyph(text);
+            let want = expected(variant, emoji);
+            assert_eq!(freetype_image(&face, glyph, side), want, "COLR of {text:?} in {name}");
+
+            let drawn = paths(&shaper.svg(glyph));
+            let mut image: Image = vec![vec![None; side]; side];
+            for (y, row) in image.iter_mut().enumerate() {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    // the drawing area ends at the baseline
+                    let (px, py) = ((x as f64 + 0.5) * unit as f64, (y as f64 + 0.5 - side as f64) * unit as f64);
+                    let painted: Vec<bool> = drawn.iter().map(|p| inside(&p.1, px, py)).collect();
+                    let top = painted.iter().rposition(|&p| p);
+                    // no seams: whatever is painted is painted by every layer below as well
+                    assert!(top.is_none_or(|top| painted[..top].iter().all(|&p| p)), "{text:?} ({x}, {y}) in {name}");
+                    *pixel = top.map(|i| drawn[i].0);
+                }
+            }
+            assert_eq!(image, want, "SVG of {text:?} in {name}");
+        }
+
+        // U+2764 is text unless U+FE0F asks for the picture
+        let colour = shaper.glyph("\u{2764}\u{FE0F}");
+        for text in ["\u{2764}", "\u{2764}\u{FE0E}"] {
+            let mono = shaper.glyph(text);
+            assert_ne!(mono, colour, "{text:?}");
+            assert_eq!(shaper.svg(mono), "", "{text:?}");
+            let silhouette: Image = expected(variant, "2764-fe0f").iter().map(|r| r.iter().map(|p| p.map(|_| [0; 3])).collect()).collect();
+            assert_eq!(freetype_image(&face, mono, side), silhouette, "{text:?} in {name}");
+        }
+        // cmap 12 and 14 as FreeType reads them
+        assert!(face.get_char_index(0x1F600).is_some());
+        assert_eq!(shaper.shape("\u{1F1F7}\u{1F1F0}").len(), 2, "not the flag");
+
+        // drawn in one size only
+        let rocket = shaper.shape("\u{1F680}")[0].0;
+        match variant {
+            "16" => assert_eq!(freetype_image(&face, rocket, side), expected(variant, ONE_SIZE)),
+            _ => assert_eq!(rocket, 0, "{name} has no 7x7 rocket"),
+        }
+    }
+}
+
+/// Where two colours meet, the lower layer goes on under the upper one, so no background shows at
+/// sizes that do not divide into pixels.
+#[test]
+fn colours_that_touch_leave_no_seam() {
+    let temp = Temp::new("seam");
+    copy_project(&temp.0);
+    let folder = temp.0.join("emoji/14x14");
+    std::fs::create_dir_all(&folder).unwrap();
+    let halves: Image = (0..14).map(|y| (0..14).map(|x| Some(COLOURS[usize::from(x + y > 13)].1)).collect()).collect();
+    write_png(&folder.join("1f600.png"), &halves);
+    let out = Temp::new("seam-out");
+    assert!(run(&["build", temp.0.to_str().unwrap(), "--out", out.0.to_str().unwrap()]).status.success());
+    let library = freetype::Library::init().unwrap();
+    let face = library.new_face(out.0.join("Bitkodi-16.ttf"), 0).unwrap();
+    for size in [17, 23, 31] {
+        face.set_pixel_sizes(0, size).unwrap();
+        let glyph = face.get_char_index(0x1F600).unwrap();
+        let pixels: BTreeMap<(i32, i32), u8> = freetype_pixels(&face, glyph, size as i32).into_iter().map(|p| ((p.0, p.1), p.2[3])).collect();
+        let around = |x, y| [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().all(|d| pixels.contains_key(&(x + d.0, y + d.1)));
+        let holes: Vec<_> = pixels.iter().filter(|(&(x, y), &a)| a < 255 && around(x, y)).collect();
+        assert!(holes.is_empty(), "size {size}: {holes:?}");
+    }
+}
+
+#[test]
+fn bad_pictures_are_named_with_the_reason() {
+    let check = |file: &str, image: &Image| {
+        let temp = project("bad");
+        let path = temp.0.join("emoji").join(file);
+        write_png(&path, image);
+        let out = run(&["check", temp.0.to_str().unwrap()]);
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        let line = text.lines().find(|l| l.contains("error:")).unwrap().to_string();
+        assert!(line.contains(file), "{line}");
+        line
+    };
+    let wrong = check("14x14/1f601.png", &picture(7, 0));
+    assert!(wrong.contains("is 7x7, the 14x14 folder takes 14x14"), "{wrong}");
+
+    let temp = Temp::new("alpha");
+    let translucent = temp.0.join("p.png");
+    let mut encoder = png::Encoder::new(std::fs::File::create(&translucent).unwrap(), 7, 7);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.write_header().unwrap().write_image_data(&[128; 7 * 7 * 4]).unwrap();
+    let project_with = project("translucent");
+    std::fs::copy(&translucent, project_with.0.join("emoji/7x7/1f601.png")).unwrap();
+    let out = run(&["check", project_with.0.to_str().unwrap()]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("7x7/1f601.png:1: error: pixel (0, 0) has alpha 128"), "{text}");
+
+    let name = check("7x7/smile.png", &picture(7, 0));
+    assert!(name.contains("`smile` is not a code point in hex"), "{name}");
+
+    let twice = check("7x7/2764.png", &picture(7, 0));
+    assert!(twice.contains("is the same emoji as") && twice.contains("2764-fe0f.png"), "{twice}");
+}
+
+#[test]
+fn check_tells_what_is_not_drawn_and_passes() {
+    let temp = project("notices");
+    let checked = check_dir(&temp.0, &Default::default());
+    assert!(checked.result.is_some());
+    let all: Vec<String> = checked.diags.iter().map(ToString::to_string).collect();
+    let all = all.join("\n");
+    assert!(all.contains("14x14/1f680.png:1: warning: no 7x7 picture"), "{all}");
+    for size in ["7x7", "14x14"] {
+        for part in ["U+1F469", "U+1F467", "U+0031", "U+20E3"] {
+            assert!(all.contains(&format!("emoji/{size}:1: warning: {part} has no picture")), "{size} {part}:\n{all}");
+        }
+    }
+    assert!(!all.contains("U+200D has no") && !all.contains("U+1F3FD has no"), "{all}");
+}
+
+fn solid(sequence: Vec<u32>) -> (Vec<u32>, Picture) {
+    let picture = Picture {
+        file: String::new(),
+        size: 14,
+        pixels: vec![Some([1, 2, 3]); 196],
+    };
+    (sequence, picture)
+}
+
+#[test]
+fn a_font_past_its_limits_is_an_error_and_a_large_ligature_table_still_shapes() {
+    let (project, fonts) = check_dir(&source_project(), &Default::default()).result.unwrap();
+    let font = &fonts[2];
+    let too_many = (0..55_000).map(|i| solid(vec![0x20000 + i])).collect();
+    let error = bitkodi::ttf::write(font, &too_many, "Big", project.timestamp).unwrap_err();
+    assert!(error.contains("65535 glyphs"), "{error}");
+
+    // 100 first characters with 80 sequences each: more than one 64 KiB subtable of ligatures
+    let many = (0..100).flat_map(|a| (0..80).map(move |b| solid(vec![0x1F300 + a, 0x200D, 0x1F400 + b]))).collect();
+    let file = bitkodi::ttf::write(font, &many, "Big", project.timestamp).unwrap();
+    let shaper = Shaper::new(file);
+    let mut seen = std::collections::HashSet::new();
+    for a in 0..100 {
+        for b in 0..80 {
+            let text: String = [0x1F300 + a, 0x200D, 0x1F400 + b].map(|c| char::from_u32(c).unwrap()).iter().collect();
+            assert!(seen.insert(shaper.glyph(&text)), "{text:?} shares a glyph");
+        }
+    }
+}
