@@ -755,6 +755,41 @@ fn syllables_of(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame) ->
     ONSETS.iter().map(|&onset| compose(pieces, onset, stages, frame).ok()).collect()
 }
 
+/// Pixel edges along which the inks of two parts of a syllable meet, for every two of onset,
+/// vertical vowel, horizontal vowel and coda. A pixel the paint style adds outside every box belongs
+/// to the part on its right, whose corner it grew from.
+fn contacts(project: &Project, syllable: &Composed) -> [u32; 6] {
+    let role = |p: &Piece| match p.form {
+        Form::Side | Form::Below => 0,
+        Form::Vowel if matches!(project.side(p.jamo), Side::Left | Side::Right) => 1,
+        Form::Vowel => 2,
+        Form::Coda => 3,
+    };
+    let bitmap = &syllable.bitmap;
+    let (width, height) = (bitmap.width, bitmap.height());
+    let holding = |x: usize, y: usize| {
+        let found = syllable.parts.iter().find(|(r, _)| (r.x..r.x + r.w).contains(&x) && (r.y..r.y + r.h).contains(&y));
+        found.map(|(_, p)| role(p))
+    };
+    let owners: Vec<Option<usize>> = (0..width * height)
+        .map(|at| (at % width, at / width))
+        .map(|(x, y)| bitmap.get(x, y).then(|| holding(x, y).or_else(|| holding(x + 1, y)).expect("ink comes from a part")))
+        .collect();
+    let mut met = [0; 6];
+    for (at, &owner) in owners.iter().enumerate() {
+        let right = (at % width + 1 < width).then(|| owners[at + 1]);
+        let below = owners.get(at + width).copied();
+        for other in [right, below].into_iter().flatten().flatten() {
+            if let Some(owner) = owner.filter(|&o| o != other) {
+                let (a, b) = (owner.min(other), owner.max(other));
+                // (0,1) (0,2) (0,3) (1,2) (1,3) (2,3)
+                met[[0, 2, 3][a] + b - 1] += 1;
+            }
+        }
+    }
+    met
+}
+
 /// How well the syllables of one frame read, against which another frame for them is held.
 struct Standing {
     unreadable: Vec<bool>,
@@ -765,10 +800,15 @@ struct Standing {
     alike: usize,
     /// the pixels between the two closest
     nearest: u32,
+    /// where the parts of each syllable meet, see [`contacts`]
+    contacts: Vec<[u32; 6]>,
+    /// syllables of another vowel or coda no more than `NEAR` pixels from one of these
+    alike_elsewhere: usize,
 }
 
 impl Standing {
-    fn of(syllables: &[Composed]) -> Self {
+    /// `neighbors` holds, onset by onset, the syllables that differ in the vowel or the coda only.
+    fn of(project: &Project, syllables: &[Composed], neighbors: &[Vec<Bitmap>]) -> Self {
         let between: Vec<u32> = (syllables.iter().enumerate())
             .flat_map(|(i, a)| syllables[..i].iter().map(move |b| apart(&a.bitmap, &b.bitmap)))
             .collect();
@@ -778,6 +818,10 @@ impl Standing {
             thinned: syllables.iter().map(|c| audit::thin_strokes(&c.parts)).collect(),
             alike: between.iter().filter(|&&d| d <= NEAR).count(),
             nearest: between.into_iter().min().expect("19 onsets"),
+            contacts: syllables.iter().map(|c| contacts(project, c)).collect(),
+            alike_elsewhere: (syllables.iter().zip(neighbors))
+                .map(|(c, others)| others.iter().filter(|other| apart(&c.bitmap, other) <= NEAR).count())
+                .sum(),
         }
     }
 
@@ -792,6 +836,14 @@ impl Standing {
         self.thinned.iter().zip(&before.thinned).all(|(now, then)| now <= then)
     }
 
+    /// No two parts of a syllable meet along more edges than they did, none where they did not.
+    fn keeps_parts_apart(&self, before: &Standing) -> bool {
+        self.contacts
+            .iter()
+            .zip(&before.contacts)
+            .all(|(now, then)| now.iter().zip(then).all(|(now, then)| now <= then))
+    }
+
     /// No more onsets look alike, and none closer than the closest did, up to `NEAR`.
     fn tells_apart_as_well(&self, before: &Standing) -> bool {
         self.alike <= before.alike && self.nearest >= before.nearest.min(NEAR)
@@ -800,9 +852,9 @@ impl Standing {
 
 /// Whether a frame may replace the one `before` stands for, whose side strokes do not all show:
 /// they show in it, it draws every syllable, hides no stroke, fills no part of several strokes and
-/// repeats no picture, neither among its own nor of the `others`, and it makes no onset read worse
-/// (see [`Standing`]).
-fn may_replace(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame, others: &HashSet<Vec<u32>>, before: &Standing) -> bool {
+/// repeats no picture, neither among its own nor of the `others`, and it makes no onset read worse,
+/// lets no parts meet more and adds no look-alike among the `neighbors` (see [`Standing`]).
+fn may_replace(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame, others: &HashSet<Vec<u32>>, neighbors: &[Vec<Bitmap>], before: &Standing) -> bool {
     if !side_strokes_show(pieces, stages, frame) {
         return false;
     }
@@ -821,8 +873,8 @@ fn may_replace(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame, oth
     if !sound {
         return false;
     }
-    let now = Standing::of(&syllables);
-    now.reads_as_well(before) && now.tells_apart_as_well(before) && now.draws_as_thick(before)
+    let now = Standing::of(project, &syllables, neighbors);
+    now.reads_as_well(before) && now.tells_apart_as_well(before) && now.draws_as_thick(before) && now.keeps_parts_apart(before) && now.alike_elsewhere <= before.alike_elsewhere
 }
 
 type Chosen = HashMap<VowelCoda, Arc<FrameChoice>>;
@@ -930,7 +982,9 @@ pub fn syllables() -> impl Iterator<Item = char> {
 /// A side stroke that does not show is not weighed against anything: where the frame chosen has
 /// one, the best of the frames that show them all and read no worse takes its place (see
 /// [`may_replace`]), and it stays if there is none.
-/// This comes after every choice is made, so no other frame moves.
+/// This comes after every choice is made, so no other frame moves. Cells are taken in vowel then
+/// coda order, each held against the frames accepted before it: the look-alikes across two cells
+/// cannot be counted in one alone, and never grow this way.
 fn show_side_strokes(pieces: &mut Pieces, keys: &[Key], drawn: &mut HashMap<VowelCoda, Row>, chosen: &mut Chosen) {
     for (key, stages, ranked) in keys {
         if side_strokes_show(pieces, *stages, chosen[key].frame) {
@@ -941,8 +995,18 @@ fn show_side_strokes(pieces: &mut Pieces, keys: &[Key], drawn: &mut HashMap<Vowe
             .filter(|(k, _)| *k != key)
             .flat_map(|(_, row)| row.iter().flatten().map(|b| b.rows.clone()))
             .collect();
-        let before = Standing::of(&syllables_of(pieces, *stages, chosen[key].frame).expect("a chosen frame draws every syllable"));
-        let admit = |pieces: &mut Pieces, frame| may_replace(pieces, *stages, frame, &others, &before);
+        let (vowel, coda) = *key;
+        let neighbors: Vec<Vec<Bitmap>> = (0..ONSETS.len())
+            .map(|i| {
+                keys.iter()
+                    .filter(|((v, c), ..)| (*v == vowel) != (*c == coda))
+                    .filter_map(|(k, ..)| drawn[k][i].clone())
+                    .collect()
+            })
+            .collect();
+        let first = syllables_of(pieces, *stages, chosen[key].frame).expect("a chosen frame draws every syllable");
+        let before = Standing::of(pieces.project, &first, &neighbors);
+        let admit = |pieces: &mut Pieces, frame| may_replace(pieces, *stages, frame, &others, &neighbors, &before);
         let Some((frame, penalty, total)) = told_apart(pieces, *key, *stages, ranked, (drawn, chosen), admit) else {
             continue;
         };
