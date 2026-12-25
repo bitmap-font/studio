@@ -1,7 +1,6 @@
 pub mod audit;
 pub mod check;
 pub mod engine;
-pub mod likeness;
 pub mod overrides;
 pub mod project;
 pub mod review;
