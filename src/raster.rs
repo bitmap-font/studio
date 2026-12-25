@@ -4,7 +4,7 @@
 //! 7, and 13 lines at 14, whose middle row and column are then doubled. Lines are one lattice line
 //! wide. Every distinct coordinate of the drawing gets one lattice line, shared by edges and lines
 //! alike, and coordinates at the same distance from opposite sides of the canvas get mirrored lines:
-//! a mirrored drawing stays mirrored.
+//! a drawing whose written points mirror each other stays mirrored.
 
 use std::collections::{BTreeMap, BTreeSet};
 
