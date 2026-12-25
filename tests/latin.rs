@@ -390,6 +390,22 @@ fn capitals_digits_and_small_letters_stand_on_the_lines_of_the_table() {
     assert!(wrong.is_empty(), "{} off their lines:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+#[test]
+fn a_letter_is_one_piece() {
+    every(|name, _, _, set, _| {
+        for c in ('A'..='Z').chain('a'..='z').filter(|c| !"ij".contains(*c)) {
+            let mut left = drawn(set.get(c));
+            let mut reached = vec![left.pop().unwrap()];
+            while let Some((x, y)) = reached.pop() {
+                let touches = |p: &(i32, i32)| (p.0 - x).abs() <= 1 && (p.1 - y).abs() <= 1;
+                reached.extend(left.iter().copied().filter(touches));
+                left.retain(|p| !touches(p));
+            }
+            assert!(left.is_empty(), "{name}: `{c}` is in pieces, {left:?} apart from the rest");
+        }
+    });
+}
+
 /// The drawing of `label` in `text`, its label line included.
 fn block<'a>(text: &'a str, label: &str) -> &'a str {
     let start = text.find(&format!("'{label}':\n")).unwrap();
