@@ -14,6 +14,8 @@
   .cell.changed { border-color: #c60; }
   canvas { image-rendering: pixelated; margin: 0 3px; vertical-align: top; }
   pre { line-height: 1; margin: 4px 0; }
+  .emoji { border: 1px solid #ddd; padding: 4px; text-align: center; }
+  .emoji figure { display: inline-block; margin: 0 4px; vertical-align: top; }
   .lost { color: #666; border-top: 1px dotted #ccc; }
   h3 { margin-bottom: 4px; }
   .same { word-break: break-all; }
@@ -24,6 +26,7 @@
     <label><input type="radio" name="view" value="changed" checked> 바뀐 음절</label>
     <label><input type="radio" name="view" value="low"> 점수 낮은 순</label>
     <label><input type="radio" name="view" value="text"> 문장</label>
+    <label><input type="radio" name="view" value="emoji"> 이모지</label>
     <input id="text" placeholder="비교할 문장" value="다람쥐 헌 쳇바퀴에 타고파" size="30">
     <span id="status"></span>
   </header>
@@ -64,6 +67,32 @@ function cell(glyph) {
   return b;
 }
 
+function paint(rows, scale) {
+  const c = document.createElement("canvas");
+  c.width = rows[0].length * scale;
+  c.height = rows.length * scale;
+  const g = c.getContext("2d");
+  // a checkerboard under the transparent pixels, so that white ones show
+  rows.forEach((row, y) => row.forEach((colour, x) => {
+    g.fillStyle = colour ?? ((x + y) % 2 ? "#ddd" : "#f4f4f4");
+    g.fillRect(x * scale, y * scale, scale, scale);
+  }));
+  return c;
+}
+
+function emojiCell(emoji) {
+  const box = el("div", undefined, "emoji");
+  box.append(el("div", `${emoji.text} ${emoji.code}`));
+  for (const variant of emoji.variants) {
+    const figure = el("figure");
+    // the same height on screen for every variant: 7px pictures twice as large
+    figure.append(variant.rows ? paint(variant.rows, 112 / variant.rows.length) : el("div", `${variant.size} 그림 없음`));
+    figure.append(el("figcaption", variant.v));
+    box.append(figure);
+  }
+  return box;
+}
+
 async function get(path, params) {
   const query = new URLSearchParams({ v: $("variant").value, ...params });
   const r = await fetch(`${path}?${query}`);
@@ -83,7 +112,8 @@ async function refresh() {
   let glyphs = state.changed;
   if (view === "low") glyphs = (await get("/api/low")).glyphs;
   if (view === "text") glyphs = (await get("/api/text", { t: $("text").value })).glyphs;
-  $("list").replaceChildren(...glyphs.map(cell));
+  const cells = view === "emoji" ? (await get("/api/emoji")).emoji.map(emojiCell) : glyphs.map(cell);
+  $("list").replaceChildren(...cells);
   $("status").textContent = `#${state.version} · 바뀐 음절 ${state.changedTotal}` + (state.changedTotal > 300 ? " (300개 표시)" : "") + ` · 다시 만들기 ${state.rebuildMs}ms`;
   if (selected) await show();
 }

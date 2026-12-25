@@ -164,3 +164,51 @@ fn saving_reaches_a_connected_page() {
     let first = &state["changed"][0];
     assert_ne!(first["before"], first["after"]);
 }
+
+/// Saving an emoji source reaches the page with the three variants in colour; a broken one is
+/// reported with its line while the last good pictures stay.
+#[test]
+fn saving_an_emoji_source_reaches_a_connected_page() {
+    let temp = committed_project();
+    std::fs::create_dir(temp.0.join("emoji")).unwrap();
+    let mut server = Server(
+        Command::new(BIN)
+            .args(["review", temp.0.to_str().unwrap(), "--port", "0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let address = line.split("http://").nth(1).and_then(|s| s.split('/').next()).unwrap().to_string();
+    let mut events = BufReader::new(request(&address, "/events"));
+    let first = next_event(&mut events);
+    assert_eq!(get(&address, "/api/emoji?v=8")["emoji"].as_array().unwrap().len(), 0);
+
+    // events of the start may still arrive, so wait for the answer that shows the save
+    let mut until = |done: &dyn Fn(&Value) -> bool| loop {
+        assert!(next_event(&mut events) > first);
+        let out = get(&address, "/api/emoji?v=8");
+        if done(&out) {
+            return out;
+        }
+    };
+    let source = temp.0.join("emoji/a.yaff");
+    let text = |colour: &str| format!("color.palette:\n    Y {colour}\ncolor.canvas: 16 16\nu+1f600:\n    -\n\n    color.shapes:\n        Y fill ellipse cx=8 cy=8 rx=8 ry=8\n");
+    std::fs::write(&source, text("#ffcc33")).unwrap();
+    let out = until(&|o| o["emoji"][0]["variants"][0]["rows"][3][3] == "#ffcc33");
+    let variants = out["emoji"][0]["variants"].as_array().unwrap();
+    let sides: Vec<_> = variants.iter().map(|v| (v["v"].as_str().unwrap(), v["rows"].as_array().unwrap().len())).collect();
+    assert_eq!(sides, [("8", 7), ("8x2", 14), ("16", 14)]);
+    assert!(variants[0]["rows"][0][0].is_null(), "outside the disc is transparent");
+
+    std::fs::write(&source, text("#3366ff")).unwrap();
+    let good = until(&|o| o["emoji"][0]["variants"][0]["rows"][3][3] == "#3366ff");
+
+    std::fs::write(&source, text("#3366ff") + "        Q fill ellipse cx=8 cy=8 rx=8 ry=8\n").unwrap();
+    let broken = until(&|o| !o["diags"].as_array().unwrap().is_empty());
+    let diag = &broken["diags"][0];
+    assert!(diag["file"].as_str().unwrap().ends_with("emoji/a.yaff"), "{diag}");
+    assert_eq!(diag["line"], 9);
+    assert_eq!(broken["emoji"], good["emoji"]);
+}
