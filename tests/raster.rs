@@ -188,3 +188,17 @@ fn small_features_of_the_drawings_are_not_merged_away() {
     let top: Vec<bool> = (0..7).map(|x| emoji.sizes[&7][&vec![0x2764]].get(x, 0).is_some()).collect();
     assert_eq!(top, [false, true, true, false, true, true, false]);
 }
+
+/// The two limits the README states: a line that lands on the middle lattice line is two pixels
+/// wide at 14, and a shape that only looks mirrored, with a point on one side alone, need not be.
+#[test]
+fn the_limits_the_readme_names() {
+    let outline = |fill, points: &[(f64, f64)]| {
+        let shapes = [shape(1, fill, Geometry::Path(vec![points.to_vec()]))];
+        render(CANVAS, &shapes, 14).0
+    };
+    let line = outline(false, &[(7.5, 2.0), (7.5, 14.0)]);
+    assert_eq!((0..14).filter(|x| line[7 * 14 + x].is_some()).collect::<Vec<_>>(), [6, 7]);
+    let triangle = outline(true, &[(8.0, 1.0), (15.0, 15.0), (1.0, 15.0), (4.5, 8.0), (8.0, 1.0)]);
+    assert!((0..14 * 14).any(|i| triangle[i].is_some() != triangle[i / 14 * 14 + 13 - i % 14].is_some()));
+}
