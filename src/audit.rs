@@ -1,7 +1,7 @@
 //! Counts the syllables of a typeset variant that leave what the variant promises.
 
 use crate::engine::{Bitmap, LAST_RESORT, TERMS, UNREADABLE};
-use crate::typeset::{Font, Glyph, Piece, Rect};
+use crate::typeset::{Font, Form, Glyph, Piece, Rect};
 use std::sync::Arc;
 
 #[derive(Debug, Default)]
@@ -66,21 +66,69 @@ fn holes(filled: &dyn Fn(usize, usize) -> bool, w: usize, h: usize, eared: bool)
     count
 }
 
-/// The parts of the glyph whose ring or box has lost its inside. It looks only at the finished
-/// pixels inside the box each jamo was drawn into, not at the engine's scoring: the box must hold,
-/// for every closed shape of the jamo, a blank region that no 4-connected path leads out of.
-pub fn lost_insides(g: &Glyph) -> Vec<(Rect, &Piece)> {
-    lost_insides_of(&g.bitmap, &g.parts)
+/// The box to measure each part of the glyph in: the one the engine composed it in, or for a hand
+/// drawn syllable, whose ink need not stay in those, what the drawing itself shows. Only an onset
+/// over a horizontal vowel that is a plain bar, over a coda or not, can be told apart: the bar is
+/// the widest run of inked rows, its rows all alike, and blank rows part it from the rest. `None`
+/// for any other drawing, such as one whose parts touch.
+pub fn part_boxes(g: &Glyph) -> Option<Vec<(Rect, &Piece)>> {
+    let mut parts: Vec<(Rect, &Piece)> = g.parts.iter().map(|(r, piece)| (*r, piece.as_ref())).collect();
+    if g.replaced.is_none() {
+        return Some(parts);
+    }
+    parts.sort_by_key(|(r, _)| r.y);
+    let stacked = parts.windows(2).all(|two| two[0].0.y + two[0].0.h <= two[1].0.y);
+    let rows = &g.bitmap.rows;
+    // the runs of inked rows, as (first row, rows, columns inked)
+    let mut runs: Vec<(usize, usize, u32)> = Vec::new();
+    for (y, &row) in rows.iter().enumerate().filter(|(_, row)| **row != 0) {
+        match runs.last_mut().filter(|(top, h, _)| *top + *h == y) {
+            Some((_, h, ink)) => (*h, *ink) = (*h + 1, *ink | row),
+            None => runs.push((y, 1, row)),
+        }
+    }
+    let bar = (0..runs.len()).max_by_key(|&i| runs[i].2.count_ones())?;
+    let (top, h, ink) = runs[bar];
+    let plain = rows[top..top + h].iter().all(|&row| row == ink);
+    let boxed = |runs: &[(usize, usize, u32)]| {
+        let (&(y, ..), &(last, h, _)) = (runs.first()?, runs.last()?);
+        let ink = runs.iter().fold(0, |all, run| all | run.2);
+        let x = ink.trailing_zeros() as usize;
+        Some(Rect {
+            x,
+            y,
+            w: (u32::BITS - ink.leading_zeros()) as usize - x,
+            h: last + h - y,
+        })
+    };
+    let boxes: Vec<Rect> = [&runs[..bar], &runs[bar..=bar], &runs[bar + 1..]].into_iter().filter_map(boxed).collect();
+    let vowel_between = parts.get(1).is_some_and(|(_, p)| p.form == Form::Vowel);
+    (stacked && plain && vowel_between && bar > 0 && boxes.len() == parts.len()).then(|| parts.into_iter().zip(boxes).map(|((_, piece), r)| (r, piece)).collect())
 }
 
-/// [`lost_insides`] of a picture not yet made a glyph.
+/// The parts of the glyph whose ring or box has lost its inside. It looks only at the finished
+/// pixels inside the box of each jamo (see [`part_boxes`]), not at the engine's scoring: the box
+/// must hold, for every closed shape of the jamo, a blank region that no 4-connected path leads out
+/// of. A drawing whose parts cannot be told apart shows none of its insides.
+pub fn lost_insides(g: &Glyph) -> Vec<(Rect, &Piece)> {
+    match part_boxes(g) {
+        Some(parts) => lost_of(&g.bitmap, parts.into_iter()),
+        None => g.parts.iter().filter(|(_, p)| closed_shapes(p.jamo) > 0).map(|(r, p)| (*r, p.as_ref())).collect(),
+    }
+}
+
+/// [`lost_insides`] of a picture the engine composed, not yet made a glyph.
 pub(crate) fn lost_insides_of<'a>(bitmap: &Bitmap, parts: &'a [(Rect, Arc<Piece>)]) -> Vec<(Rect, &'a Piece)> {
-    let lost = |(r, piece): &&(Rect, Arc<Piece>)| {
+    lost_of(bitmap, parts.iter().map(|(r, piece)| (*r, piece.as_ref())))
+}
+
+fn lost_of<'a>(bitmap: &Bitmap, parts: impl Iterator<Item = (Rect, &'a Piece)>) -> Vec<(Rect, &'a Piece)> {
+    let lost = |(r, piece): &(Rect, &Piece)| {
         let filled = |x: usize, y: usize| bitmap.get(r.x + x, r.y + y);
         let eared = matches!(piece.jamo, 'ㅂ' | 'ㅃ' | 'ㄼ' | 'ㅄ');
         holes(&filled, r.w, r.h, eared) < closed_shapes(piece.jamo)
     };
-    parts.iter().filter(lost).map(|(r, piece)| (*r, piece.as_ref())).collect()
+    parts.filter(lost).collect()
 }
 
 /// Whether the engine could draw some part of these only unreadably. A hand drawn part is not judged.

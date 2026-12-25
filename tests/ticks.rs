@@ -3,9 +3,9 @@
 
 use std::path::Path;
 
-use bitkodi::audit::{audit, thin_strokes};
+use bitkodi::audit::{audit, part_boxes, thin_strokes};
 use bitkodi::check::check_dir;
-use bitkodi::typeset::{decompose, Font, Form, Glyph};
+use bitkodi::typeset::{decompose, Font, Form, Glyph, Piece, Rect};
 
 fn load() -> Vec<Font> {
     let checked = check_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/bitkodi"), &Default::default());
@@ -140,10 +140,10 @@ fn no_syllable_has_more_thin_strokes_than_before() {
 
 /// The part a pixel of the finished picture belongs to, as 0 onset, 1 vertical vowel, 2 horizontal
 /// vowel, 3 coda.
-fn owner(g: &Glyph, x: usize, y: usize) -> Option<usize> {
+fn owner(parts: &[(Rect, &Piece)], x: usize, y: usize) -> Option<usize> {
     // a box holds its part's ink; the serif the paint style adds left of a corner may fall outside
     // every box, next to the one it grew from
-    let holding = |x: usize| g.parts.iter().find(|(r, _)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
+    let holding = |x: usize| parts.iter().find(|(r, _)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
     let (_, piece) = holding(x).or_else(|| holding(x + 1))?;
     Some(match piece.form {
         Form::Side | Form::Below => 0,
@@ -154,9 +154,11 @@ fn owner(g: &Glyph, x: usize, y: usize) -> Option<usize> {
 }
 
 /// The pixel edges along which each two parts meet: how many for every pair `(a, b)`, `a < b`.
-fn meetings(g: &Glyph) -> [[u32; 4]; 4] {
+/// `None` for a drawing whose parts cannot be told apart, see [`part_boxes`].
+fn meetings(g: &Glyph) -> Option<[[u32; 4]; 4]> {
+    let parts = part_boxes(g)?;
     let mut met = [[0; 4]; 4];
-    let inked = |x: usize, y: usize| g.bitmap.get(x, y).then(|| owner(g, x, y).expect("ink comes from a part"));
+    let inked = |x: usize, y: usize| g.bitmap.get(x, y).then(|| owner(&parts, x, y).expect("ink comes from a part"));
     for y in 0..g.bitmap.height() {
         for x in 0..g.bitmap.width {
             let Some(here) = inked(x, y) else { continue };
@@ -167,7 +169,7 @@ fn meetings(g: &Glyph) -> [[u32; 4]; 4] {
             }
         }
     }
-    met
+    Some(met)
 }
 
 #[test]
@@ -186,10 +188,11 @@ fn no_two_parts_of_a_syllable_meet_more_than_before() {
             .glyphs
             .iter()
             .filter(|g| {
-                let now = meetings(g);
-                [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
-                    .into_iter()
-                    .any(|(a, b)| now[a][b] > before.get(&(g.char, (a, b))).copied().unwrap_or(0))
+                meetings(g).is_none_or(|now| {
+                    [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+                        .into_iter()
+                        .any(|(a, b)| now[a][b] > before.get(&(g.char, (a, b))).copied().unwrap_or(0))
+                })
             })
             .map(|g| g.char)
             .collect();
