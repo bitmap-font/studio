@@ -10,6 +10,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
 use crate::engine::{self, Bitmap, Candidate, Neighbor, Pen, Weights, COUNTER, DISTINCT, LAST_RESORT, LOST, SHARE, TERMS};
+use crate::likeness::{self, Shape, SAME};
 use crate::overrides::Target;
 use crate::project::{Jamo, Project, Variant, CODAS, ONSETS, VOWELS};
 use crate::source::{Diag, Edge, Side, Stroke};
@@ -22,11 +23,9 @@ const BALANCE: f64 = 1.5;
 const TOUCHING: f64 = 20.0;
 /// cost of a part that has no room for its strokes
 const UNFIT: f64 = 100_000.0;
-/// a picture only a couple of pen dots away from another jamo, thick pens: dearer than any
-/// reshaping of a part, far cheaper than thinning one
+/// cost of each pixel short of telling two jamo apart, thick pens: dearer than any reshaping of a
+/// part, far cheaper than thinning one
 const ALIKE: f64 = 20.0;
-/// how many pixels apart still counts as alike
-const NEAR: u32 = 8;
 
 /// source hash, box width, box height, pen, neighbour, half of a pair
 type RenderKey = (u64, usize, usize, Pen, Neighbor, bool);
@@ -137,6 +136,10 @@ pub struct Pieces<'a> {
     hashes: HashMap<*const Jamo, u64>,
     /// penalty of all 19 onsets in one box
     onset_sums: HashMap<(Form, usize, usize), f64>,
+    /// every jamo picture frames are judged by, numbered
+    shapes: HashMap<Shape, u32>,
+    by_number: Vec<Shape>,
+    residuals: HashMap<(u32, u32), u32>,
 }
 
 impl<'a> Pieces<'a> {
@@ -148,6 +151,9 @@ impl<'a> Pieces<'a> {
             made: HashMap::new(),
             hashes: project.jamo.values().map(|j| (std::ptr::from_ref(j), hash(j))).collect(),
             onset_sums: HashMap::new(),
+            shapes: HashMap::new(),
+            by_number: Vec::new(),
+            residuals: HashMap::new(),
         }
     }
 
@@ -214,16 +220,24 @@ impl<'a> Pieces<'a> {
         let weight = self.cache.weights.distinct;
         // fewer pixels than one dot of the pen is not a difference the eye finds
         let dot = (pen.tx * pen.ty) as u32;
-        let closest = taken.iter().map(|other| apart(&c.bitmap, other)).min();
+        let thick = engine::thick(pen);
+        // a thick pen: what a reader tells apart wherever the picture stands, see `likeness`
+        let own = thick.then(|| likeness::shape(&c.bitmap.rows));
+        let closest = taken
+            .iter()
+            .map(|other| match &own {
+                Some(own) => likeness::residual(own, &likeness::shape(&other.rows)),
+                None => apart(&c.bitmap, other),
+            })
+            .min();
         let penalty = match closest {
             Some(0) => weight,
             Some(n) if n < dot => weight / 2.0,
             _ => 0.0,
         };
-        let alike = if engine::thick(pen) && closest.is_some_and(|n| n > 0 && n <= NEAR) {
-            ALIKE
-        } else {
-            0.0
+        let alike = match closest {
+            Some(n) if thick && n > 0 => ALIKE * f64::from((SAME + 1).saturating_sub(n)),
+            _ => 0.0,
         };
         c.terms[DISTINCT] = penalty + alike;
         c.cost += penalty + alike;
@@ -637,64 +651,99 @@ fn apart(a: &Bitmap, b: &Bitmap) -> u32 {
 /// Frames are chosen for each of these.
 type VowelCoda = (char, Option<char>);
 
-/// The syllable of every onset in one frame; `None` where a part has no room.
-type Row = Vec<Option<Bitmap>>;
+/// The pictures of onset, vowel and coda of one syllable, numbered; `None` where a part has no room.
+type Pictures = Option<[u32; 3]>;
 
-fn row(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame) -> Row {
-    ONSETS.iter().map(|&o| compose(pieces, o, stages, frame).ok().map(|c| c.bitmap)).collect()
+/// The syllable of every onset in one frame.
+type Row = Vec<Pictures>;
+
+impl Pieces<'_> {
+    fn number(&mut self, shape: Shape) -> u32 {
+        if let Some(&n) = self.shapes.get(&shape) {
+            return n;
+        }
+        let n = self.by_number.len() as u32;
+        self.by_number.push(shape.clone());
+        self.shapes.insert(shape, n);
+        n
+    }
+
+    fn residual(&mut self, a: u32, b: u32) -> u32 {
+        let key = (a.min(b), a.max(b));
+        let by_number = &self.by_number;
+        *self
+            .residuals
+            .entry(key)
+            .or_insert_with(|| likeness::residual(&by_number[key.0 as usize], &by_number[key.1 as usize]))
+    }
 }
 
-/// Hands `see` the pixels between every two syllables of this frame that one jamo tells apart,
-/// always in the same order: the onsets among themselves, then each against the other vowels and
-/// the other codas, as `drawn` has them. It also says whether the other one can no longer move: an
-/// onset of this frame, or a syllable whose frame is in `chosen`.
+fn pictures(pieces: &mut Pieces, onset: char, stages: [Option<char>; 3], frame: Frame) -> Pictures {
+    let Composed { parts, .. } = compose(pieces, onset, stages, frame).ok()?;
+    let (width, height) = pieces.variant.draw;
+    let union = |parts: &[(Rect, Arc<Piece>)]| {
+        let mut all = Bitmap::new(width, height);
+        for (r, piece) in parts {
+            all.blit(piece.bitmap().expect("composed"), r.x, r.y);
+        }
+        likeness::shape(&all.rows)
+    };
+    let (onset, before) = parts.split_last().expect("an onset");
+    let (coda, vowel) = before.split_at(usize::from(stages[0].is_some()));
+    let shapes = [union(std::slice::from_ref(onset)), union(vowel), union(coda)];
+    Some(shapes.map(|s| pieces.number(s)))
+}
+
+fn row(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame) -> Row {
+    ONSETS.iter().map(|&o| pictures(pieces, o, stages, frame)).collect()
+}
+
+/// Hands `see` what tells apart the changed jamo of every two syllables of this frame that differ
+/// in one jamo, always in the same order: the onsets among themselves, then each against the other
+/// vowels and the other codas, as `drawn` has them.
 fn distances(
     pieces: &mut Pieces,
     (vowel, coda): VowelCoda,
     stages: [Option<char>; 3],
     frame: Frame,
-    (drawn, chosen): (&HashMap<VowelCoda, Row>, &Chosen),
-    mut see: impl FnMut(u32, bool) -> ControlFlow<()>,
+    drawn: &HashMap<VowelCoda, Row>,
+    mut see: impl FnMut(u32) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
-    let vowels = VOWELS.into_iter().filter(|&v| v != vowel).map(|v| (v, coda));
-    let codas = std::iter::once(None).chain(CODAS.into_iter().map(Some)).filter(|&c| c != coda).map(|c| (vowel, c));
-    let others: Vec<(&Row, bool)> = vowels.chain(codas).map(|key| (&drawn[&key], chosen.contains_key(&key))).collect();
+    let vowels = VOWELS.into_iter().filter(|&v| v != vowel).map(|v| (1, (v, coda)));
+    let codas = std::iter::once(None).chain(CODAS.into_iter().map(Some)).filter(|&c| c != coda).map(|c| (2, (vowel, c)));
+    let others: Vec<(usize, &Row)> = vowels.chain(codas).map(|(slot, key)| (slot, &drawn[&key])).collect();
     let mut before: Row = Vec::new();
     for (i, onset) in ONSETS.into_iter().enumerate() {
-        let syllable = compose(pieces, onset, stages, frame).ok().map(|c| c.bitmap);
-        for (other, fixed) in before.iter().map(|b| (b, true)).chain(others.iter().map(|&(row, fixed)| (&row[i], fixed))) {
+        let syllable = pictures(pieces, onset, stages, frame);
+        for (slot, other) in before.iter().map(|&b| (0, b)).chain(others.iter().map(|&(slot, row)| (slot, row[i]))) {
             // a part without room has paid for itself in the frame's cost
-            let pixels = match (&syllable, other) {
-                (Some(a), Some(b)) => apart(a, b),
+            let pixels = match (syllable, other) {
+                (Some(a), Some(b)) => pieces.residual(a[slot], b[slot]),
                 _ => u32::MAX,
             };
-            see(pixels, fixed)?;
+            see(pixels)?;
         }
         before.push(syllable);
     }
     ControlFlow::Continue(())
 }
 
-/// The penalty for two pictures this many pixels apart: more the closer they are within `NEAR`.
-fn crowded(apart: u32) -> f64 {
-    ALIKE * f64::from((NEAR + 1).saturating_sub(apart))
+/// The penalty for two jamo told apart by this many pixels, more the fewer they are.
+fn crowded(residual: u32) -> f64 {
+    ALIKE * f64::from((SAME + 1).saturating_sub(residual))
 }
 
-/// The frame to use instead of the cheapest, judged on whole syllables: boxes of different sizes
-/// can put two jamo in nearly the same place, which nothing before this sees. Another frame may win
-/// by being told apart better from the syllables that are settled (those still to be chosen can
-/// move away themselves). It may not bring within `NEAR` two syllables that the cheapest keeps
-/// plainly apart, more than twice as far: one pair pulled apart is no reason to push another
-/// together.
-fn told_apart(pieces: &mut Pieces, key: VowelCoda, stages: [Option<char>; 3], ranked: &[Ranked], syllables: (&HashMap<VowelCoda, Row>, &Chosen)) -> Ranked {
+/// The frame to use instead of the cheapest, judged on the jamo pictures it ends up with: the box
+/// of a part decides how long its strokes are drawn, and so whether it reads as another jamo. It
+/// may not make a pair read the same that the cheapest keeps plainly apart, more than twice as far:
+/// one pair pulled apart is no reason to push another together.
+fn told_apart(pieces: &mut Pieces, key: VowelCoda, stages: [Option<char>; 3], ranked: &[Ranked], drawn: &HashMap<VowelCoda, Row>) -> Ranked {
     let mut best = ranked[0];
     let mut base = Vec::new();
     let mut paid = 0.0;
-    let _ = distances(pieces, key, stages, best.0, syllables, |d, fixed| {
+    let _ = distances(pieces, key, stages, best.0, drawn, |d| {
         base.push(d);
-        if fixed {
-            paid += crowded(d);
-        }
+        paid += crowded(d);
         ControlFlow::Continue(())
     });
     best.2 += paid;
@@ -704,9 +753,9 @@ fn told_apart(pieces: &mut Pieces, key: VowelCoda, stages: [Option<char>; 3], ra
             break;
         }
         let (mut with, mut at) = (total, 0);
-        let kept = distances(pieces, key, stages, frame, syllables, |d, fixed| {
-            let closer = d <= NEAR && base[at] > 2 * NEAR;
-            (with, at) = (with + if fixed { crowded(d) } else { 0.0 }, at + 1);
+        let kept = distances(pieces, key, stages, frame, drawn, |d| {
+            let closer = d <= SAME && base[at] > 2 * SAME;
+            (with, at) = (with + crowded(d), at + 1);
             if closer || with >= best.2 {
                 ControlFlow::Break(())
             } else {
@@ -848,7 +897,7 @@ fn choose_frames(pieces: &mut Pieces) -> Result<Chosen, char> {
     let mut chosen = Chosen::new();
     for (key, stages, ranked) in &keys {
         let (frame, penalty, total) = if thick {
-            told_apart(pieces, *key, *stages, ranked, (&drawn, &chosen))
+            told_apart(pieces, *key, *stages, ranked, &drawn)
         } else {
             ranked[0]
         };
