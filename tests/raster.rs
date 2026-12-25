@@ -172,3 +172,19 @@ fn a_shape_is_on_the_picture_or_named() {
     println!("named as lost: {} at 14px, {} at 7px", named[0], named[1]);
     assert!(named[1] > 0);
 }
+
+/// At 7 the door of the house stands apart from its walls, and the heart keeps the notch between
+/// its two round halves.
+#[test]
+fn small_features_of_the_drawings_are_not_merged_away() {
+    let (emoji, _) = bitkodi::emoji::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata")), "");
+    let row = |c: u32, y: usize| -> Vec<bool> {
+        let picture = &emoji.sizes[&7][&vec![c]];
+        // the colour of the outline, which is that of the door frame too
+        (0..7).map(|x| picture.get(x, y) == picture.get(1, 6)).collect()
+    };
+    // wall, gap, door, gap, wall
+    assert_eq!(row(0x1F3E0, 5)[1..6], [true, false, true, false, true]);
+    let top: Vec<bool> = (0..7).map(|x| emoji.sizes[&7][&vec![0x2764]].get(x, 0).is_some()).collect();
+    assert_eq!(top, [false, true, true, false, true, true, false]);
+}

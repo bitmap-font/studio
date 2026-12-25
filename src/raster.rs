@@ -31,7 +31,7 @@ pub struct Shape {
 pub type Pixels = Vec<Option<[u8; 3]>>;
 
 /// What two coordinates of one side cost for sharing a lattice line, in squared lattice steps.
-const MERGE: f64 = 0.3;
+const MERGE: f64 = 0.1;
 
 /// Coordinates are compared in thousandths, so that `cx - rx` meets a written number.
 fn key(v: f64) -> i64 {
