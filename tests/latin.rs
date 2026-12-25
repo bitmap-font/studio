@@ -40,7 +40,11 @@ struct Built {
 impl Built {
     fn new(font: &Font, half: bool, emoji: &BTreeMap<Sequence, Picture>) -> Built {
         let write = if half { bitkodi::ttf::write } else { bitkodi::ttf::write_proportional };
-        let file = write(font, emoji, &font.variant.name, 0).unwrap();
+        Built::of(write(font, emoji, &font.variant.name, 0).unwrap(), font)
+    }
+
+    /// An already built file of the variant of `font`.
+    fn of(file: Vec<u8>, font: &Font) -> Built {
         let library = freetype::Library::init().unwrap();
         let face = library.new_memory_face(file.clone(), 0).unwrap();
         face.set_pixel_sizes(0, font.variant.cell.1 as u32).unwrap();
@@ -301,6 +305,102 @@ fn longer_runs_and_switched_off_ligatures_leave_the_characters() {
     });
 }
 
+fn coloured(built: &Built, glyph: u32) -> bool {
+    unsafe { hb_ot_color_glyph_get_layers(built.hb_face, glyph, 0, std::ptr::null_mut(), std::ptr::null_mut()) > 0 }
+}
+
+/// The six fonts `build` makes of the project with the emoji fixtures and `more` drawn on top.
+fn built_with_fixtures(more: &[&str]) -> Vec<(String, bool, Built)> {
+    let project = Temp::new("latin-emoji");
+    copy_project(&project.0);
+    std::fs::create_dir(project.0.join("emoji")).unwrap();
+    std::fs::write(project.0.join("emoji/fixtures.yaff"), include_str!("../testdata/emoji/fixtures.yaff")).unwrap();
+    if !more.is_empty() {
+        // a box for each: which picture it is does not matter here
+        let mut source = "color.palette:\n    Y #ffcc33\ncolor.canvas: 16 16\n".to_string();
+        for label in more {
+            source += &format!("{label}:\n    -\n\n    color.shapes:\n        Y fill path d=\"M1 1 H15 V15 H1 Z\"\n\n");
+        }
+        std::fs::write(project.0.join("emoji/more.yaff"), source).unwrap();
+    }
+    let out = Temp::new("latin-emoji-out");
+    let result = run(&["build", project.0.to_str().unwrap(), "--out", out.0.to_str().unwrap()]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let mut built = Vec::new();
+    for font in fonts() {
+        for (suffix, half) in [("", true), ("-Proportional", false)] {
+            let name = format!("Bitkodi-{}{suffix}.ttf", font.variant.id);
+            let file = std::fs::read(out.0.join(&name)).unwrap();
+            built.push((name, half, Built::of(file, &font)));
+        }
+    }
+    built
+}
+
+const KEYCAPS: [&str; 5] = [
+    "u+20e3",
+    "u+31, u+fe0f, u+20e3",
+    "u+23, u+fe0f, u+20e3",
+    "u+2a, u+fe0f, u+20e3",
+    "u+2764, u+fe0f, u+200d, u+1f525",
+];
+
+#[test]
+fn emoji_and_letter_ligatures_do_not_block_each_other() {
+    let colour = ["1️⃣", "#️⃣", "*️⃣", "🇰🇷", "❤️‍🔥", "❤️", "⭐", "😀"];
+    let monochrome = ["❤", "❤\u{FE0E}", "⭐\u{FE0E}"];
+    let lines: [&[&str]; 5] = [
+        &["a", "->", "b", " ", "❤️", " ", "==", " ", "⭐\u{FE0E}", " ", "fi"],
+        &["한", "->", "글", " ", "1️⃣", " ", "->", " ", "1"],
+        &["1️⃣", "==", "❤️‍🔥", "->", "🇰🇷", "!=", "⭐", "ffi", "❤"],
+        &["/", "*️⃣", " ", "*️⃣", "/"],
+        &["가", "/", "*️⃣", "#️⃣"],
+    ];
+    let widths = |run: Vec<Shaped>| run.into_iter().map(|s| (s.glyph, s.advance)).collect::<Vec<_>>();
+    for (name, half, built) in built_with_fixtures(&KEYCAPS) {
+        let syllable = built.shape("가", true)[0].advance;
+        for text in colour.iter().chain(&monochrome) {
+            let shaped = built.shape(text, true);
+            assert_eq!(shaped.len(), 1, "{name}: {text:?} {shaped:?}");
+            assert_ne!(shaped[0].glyph, 0, "{name}: {text:?}");
+            assert_eq!(coloured(&built, shaped[0].glyph), colour.contains(text), "{name}: {text:?}");
+            assert_eq!(shaped[0].advance, syllable, "{name}: {text:?}");
+            assert_eq!(shaped, built.shape(text, false), "{name}: {text:?} needs liga or calt");
+        }
+        for tokens in lines {
+            let line = tokens.concat();
+            for on in [true, false] {
+                let apart: Vec<_> = tokens.iter().flat_map(|t| widths(built.shape(t, on))).collect();
+                assert_eq!(widths(built.shape(&line, on)), apart, "{name}: {line:?}, ligatures {on}");
+            }
+        }
+        // the comparison above means something only if the letters do ligate on their own
+        for (text, ligates) in [("->", true), ("==", true), ("fi", !half), ("ffi", !half)] {
+            assert_eq!(built.shape(text, true) != built.shape(text, false), ligates, "{name}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_keycap_needs_its_drawing_and_leaves_the_character_a_letter() {
+    for drawn in [false, true] {
+        let labels: &[&str] = if drawn { &KEYCAPS } else { &[] };
+        for (name, _, built) in built_with_fixtures(labels) {
+            for base in ["1", "#"] {
+                let letter = built.shape(base, true);
+                assert!(!coloured(&built, letter[0].glyph), "{name}: {base}");
+                let keycap = built.shape(&format!("{base}\u{FE0F}\u{20E3}"), true);
+                if drawn {
+                    assert!(keycap.len() == 1 && coloured(&built, keycap[0].glyph), "{name}: {base} {keycap:?}");
+                } else {
+                    assert_eq!(keycap[0], letter[0], "{name}: {base}");
+                    assert!(keycap.iter().all(|s| !coloured(&built, s.glyph)), "{name}: {base} {keycap:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn digits_and_signs_stay_text_next_to_keycaps() {
     let bases = "#*0123456789";
@@ -311,7 +411,6 @@ fn digits_and_signs_stay_text_next_to_keycaps() {
         .map(|name| (sequence(&name), square()))
         .collect();
     let font = fonts().pop().unwrap();
-    let coloured = |built: &Built, glyph: u32| unsafe { hb_ot_color_glyph_get_layers(built.hb_face, glyph, 0, std::ptr::null_mut(), std::ptr::null_mut()) > 0 };
     for half in [true, false] {
         let built = Built::new(&font, half, &pictures);
         let plain = Built::new(&font, half, &Default::default());
