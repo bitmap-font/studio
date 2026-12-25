@@ -158,8 +158,8 @@ fn a_shape_is_on_the_picture_or_named() {
         for (k, size) in SIZES.into_iter().enumerate() {
             let (picture, hidden) = render(CANVAS, &shapes, size);
             for &i in &visible {
-                // on the picture: taking it away changes what is drawn. The others keep its
-                // coordinates, so they stay where they are
+                // on the picture: in a colour of its own it changes what is drawn. It keeps its
+                // coordinates, so nothing moves
                 let mut without = shapes.to_vec();
                 without[i].colour = [99; 3];
                 let changes = render(CANVAS, &without, size).0 != picture;

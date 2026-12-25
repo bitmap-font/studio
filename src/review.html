@@ -86,7 +86,7 @@ function emojiCell(emoji) {
   for (const variant of emoji.variants) {
     const figure = el("figure");
     // the same height on screen for every variant: 7px pictures twice as large
-    figure.append(variant.rows ? paint(variant.rows, 112 / variant.rows.length) : el("div", `${variant.size} 그림 없음`));
+    figure.append(variant.rows ? paint(variant.rows, 112 / variant.rows.length) : el("div", variant.size ? `${variant.size} 그림 없음` : "이모지를 쓰지 않는 갈래"));
     figure.append(el("figcaption", variant.v));
     box.append(figure);
   }
