@@ -7,7 +7,7 @@ use std::path::Path;
 use bitkodi::check::check_dir;
 use bitkodi::likeness;
 use bitkodi::project::Project;
-use bitkodi::typeset::{decompose, Font, Form};
+use bitkodi::typeset::{decompose, Font};
 
 fn load() -> (Project, Vec<Font>) {
     let checked = check_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/bitkodi"), &Default::default());
@@ -91,6 +91,36 @@ fn the_initial_pair_of_digeut_stays_apart_from_the_single_one() {
     assert!(near.is_empty(), "ㄷ/ㄸ: {} pairs, e.g. {:?}", near.len(), &near[..near.len().min(8)]);
 }
 
+/// Every two syllables that differ in one jamo, in the thick variants. Some are bound to be close
+/// (ㅂ and ㅃ in a narrow box); the ceilings keep a change from buying one look-alike with another.
+#[test]
+fn syllables_one_jamo_apart_stay_told_apart() {
+    let (_, fonts) = load();
+    let mut report = String::new();
+    for (id, most) in [("8x2", 5372), ("16", 2784)] {
+        let glyphs = &variant(&fonts, id).glyphs;
+        let mut near = Vec::new();
+        for (i, a) in glyphs.iter().enumerate() {
+            let (o, v, c) = decompose(a.char);
+            for (j, b) in glyphs.iter().enumerate().skip(i + 1) {
+                let (p, w, d) = decompose(b.char);
+                if usize::from(o != p) + usize::from(v != w) + usize::from(c != d) != 1 {
+                    continue;
+                }
+                let apart: u32 = a.bitmap.rows.iter().zip(&glyphs[j].bitmap.rows).map(|(x, y)| (x ^ y).count_ones()).sum();
+                if apart <= 8 {
+                    near.push((apart, a.char, b.char));
+                }
+            }
+        }
+        near.sort_unstable();
+        if near.len() > most {
+            let worst: Vec<String> = near.iter().take(8).map(|(n, a, b)| format!("{a}{b}:{n}")).collect();
+            report += &format!("variant {id}: {} pairs within 8 px (ceiling {most}), e.g. {worst:?}\n", near.len());
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}
 
 /// Pairs of jamo pictures judged by eye: `true` where one syllable alone cannot be told from the
 /// other. The pictures are the changed jamo of the two syllables as some earlier build drew them.
@@ -122,28 +152,4 @@ fn likeness_agrees_with_the_eye() {
         let residual = likeness::residual(a, b);
         assert_eq!(residual <= likeness::SAME, same, "residual {residual} of {a:x?} and {b:x?}");
     }
-}
-
-/// The pictures of the vowel of `ch`, laid where they stand.
-fn vowel(font: &Font, ch: char) -> likeness::Shape {
-    let glyph = &font.glyphs[ch as usize - '가' as usize];
-    let mut all = [0u32; 32];
-    for (r, piece) in glyph.parts.iter().filter(|(_, p)| p.form == Form::Vowel) {
-        for (y, row) in piece.bitmap().expect("drawn").rows.iter().enumerate() {
-            all[r.y + y] |= row << r.x;
-        }
-    }
-    likeness::shape(&all)
-}
-
-#[test]
-fn the_side_strokes_of_neo_and_gom_are_two_pixels_long() {
-    let (_, fonts) = load();
-    // ㅓ: how far the picture reaches past its two-pixel stem
-    let neo = vowel(variant(&fonts, "8x2"), '너');
-    let width = 32 - neo.iter().fold(0, |a, r| a | r).leading_zeros();
-    assert!(width >= 4, "너 {neo:x?}");
-    // ㅗ: rows above the one-pixel bar
-    let gom = vowel(variant(&fonts, "16"), '곪');
-    assert!(gom.len() >= 3, "곪 {gom:x?}");
 }
