@@ -131,13 +131,19 @@ fn draw() -> Pictures {
     art()
         .into_iter()
         .map(|(name, shape)| {
-            let pixels = (0..SIDE * SIDE).map(|i| shape(i % SIDE, i / SIDE)).collect();
+            let pixels: Vec<_> = (0..SIDE * SIDE).map(|i| shape(i % SIDE, i / SIDE)).collect();
             let label: Vec<String> = name.split('-').map(|c| format!("u+{c}")).collect();
+            // the silhouette, which shows black where neither colour table is drawn
+            let mut mono = Bitmap::new(SIDE, SIDE);
+            for (i, _) in pixels.iter().enumerate().filter(|p: &(usize, &Option<Rgb>)| p.1.is_some()) {
+                mono.set(i % SIDE, i / SIDE);
+            }
             let picture = Picture {
                 file: name.to_string(),
                 line: 1,
                 size: SIDE,
                 pixels,
+                mono,
             };
             (parse_label(&label.join(", ")).expect("an emoji label").0, picture)
         })

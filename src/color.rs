@@ -134,20 +134,20 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, text: &BTreeMap<u32, u16>, 
             cmap.insert(c, glyph);
             continue;
         };
-        let silhouette = mask(picture, |_| true);
+        // the outline of a colour glyph is what shows where the colour tables are not read
         if text_default(c) {
             let mono = match text.get(&c) {
                 Some(&glyph) => glyph,
-                None => glyphs.push(silhouette.clone())?,
+                None => glyphs.push(picture.mono.clone())?,
             };
             cmap.insert(c, mono);
-            let colour = glyphs.push(silhouette)?;
+            let colour = glyphs.push(picture.mono.clone())?;
             coloured.push((colour, picture));
             presented.insert(c, colour);
             as_text.insert(c);
             as_emoji.insert(c, Some(colour));
         } else {
-            let colour = glyphs.push(silhouette)?;
+            let colour = glyphs.push(picture.mono.clone())?;
             cmap.insert(c, colour);
             coloured.push((colour, picture));
             as_emoji.insert(c, None);
@@ -158,7 +158,7 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, text: &BTreeMap<u32, u16>, 
     let mut ligatures: BTreeMap<u16, Vec<(Vec<u16>, u16)>> = BTreeMap::new();
     let mut longest = 0;
     for (&sequence, &picture) in pictures.iter().filter(|(s, _)| s.len() > 1) {
-        let glyph = glyphs.push(mask(picture, |_| true))?;
+        let glyph = glyphs.push(picture.mono.clone())?;
         coloured.push((glyph, picture));
         for spelling in spellings(sequence, &cmap, &presented) {
             longest = longest.max(spelling.len());

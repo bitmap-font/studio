@@ -27,6 +27,18 @@ impl Bitmap {
     pub fn clear(&mut self, x: usize, y: usize) {
         self.rows[y] &= !(1 << x);
     }
+    /// Every pixel as a `factor` x `factor` block.
+    pub fn scaled(&self, factor: usize) -> Bitmap {
+        let mut out = Bitmap::new(self.width * factor, self.height() * factor);
+        for y in 0..out.height() {
+            for x in 0..out.width {
+                if self.get(x / factor, y / factor) {
+                    out.set(x, y);
+                }
+            }
+        }
+        out
+    }
     pub fn blit(&mut self, other: &Bitmap, x: usize, y: usize) {
         for (dy, row) in other.rows.iter().enumerate() {
             self.rows[y + dy] |= row << x;

@@ -8,6 +8,7 @@ use std::path::Path;
 
 use bitkodi::check::check_dir;
 use bitkodi::emoji::Picture;
+use bitkodi::engine::Bitmap;
 use common::{copy_project, run, source_project, Temp};
 use freetype::face::LoadFlag;
 use harfbuzz_sys as hb;
@@ -275,6 +276,12 @@ fn svg_image(svg: &str, side: usize, unit: i32) -> Image {
 #[test]
 fn colr_and_svg_draw_the_pictures_and_shaping_reaches_them() {
     let temp = project("emoji");
+    // what U+2764 is without U+FE0F: drawn by hand here, so that it can be told from the silhouette
+    for size in [14, 7] {
+        let rows = "    @......\n".repeat(7);
+        let rows = if size == 7 { rows } else { "    @@............\n".repeat(14) };
+        write_source(&temp.0, &format!("heart-mono.{size}.yaff"), &format!("u+2764@{size}x{size}.mono:\n{rows}"));
+    }
     let dirs = [Temp::new("emoji-a"), Temp::new("emoji-b")];
     for dir in &dirs {
         let result = run(&["build", temp.0.to_str().unwrap(), "--out", dir.0.to_str().unwrap()]);
@@ -318,8 +325,10 @@ fn colr_and_svg_draw_the_pictures_and_shaping_reaches_them() {
             let mono = shaper.glyph(text);
             assert_ne!(mono, colour, "{text:?}");
             assert_eq!(shaper.svg(mono), "", "{text:?}");
-            let silhouette: Image = expected(variant, "2764-fe0f").iter().map(|r| r.iter().map(|p| p.map(|_| [0; 3])).collect()).collect();
-            assert_eq!(freetype_image(&face, mono, side), silhouette, "{text:?} in {name}");
+            // the left column, two pixels wide at 14 and in the doubled 7 of 8x2
+            let thick = side / 7;
+            let column: Image = (0..side).map(|_| (0..side).map(|x| (x < thick).then_some([0; 3])).collect()).collect();
+            assert_eq!(freetype_image(&face, mono, side), column, "{text:?} in {name}");
         }
         // cmap 12 and 14 as FreeType reads them
         assert!(face.get_char_index(0x1F600).is_some());
@@ -484,6 +493,21 @@ fn a_font_built_from_shapes_shows_the_rasterised_pictures() {
             let want: Image = (0..side).map(|y| (0..side).map(|x| picture.get(x / factor, y / factor)).collect()).collect();
             assert_eq!(freetype_image(&face, glyph, side), want, "COLR of {text} in {variant}");
             assert_eq!(svg_image(&shaper.svg(glyph), side, 1024 / cell as i32), want, "SVG of {text} in {variant}");
+            // without the colour tables the outline is what shows: the monochrome picture
+            assert!(picture.mono.rows.iter().any(|&r| r != 0), "{text} is empty in monochrome at {size}");
+            face.load_glyph(glyph, LoadFlag::NO_HINTING | LoadFlag::NO_BITMAP).unwrap();
+            face.glyph().render_glyph(freetype::RenderMode::Mono).unwrap();
+            let slot = face.glyph();
+            let bitmap = slot.bitmap();
+            let mut drawn = Bitmap::new(side, side);
+            for row in 0..bitmap.rows() {
+                for column in 0..bitmap.width() {
+                    if bitmap.buffer()[(row * bitmap.pitch() + column / 8) as usize] >> (7 - column % 8) & 1 == 1 {
+                        drawn.set((slot.bitmap_left() + column) as usize, (side as i32 - slot.bitmap_top() + row) as usize);
+                    }
+                }
+            }
+            assert_eq!(drawn, picture.mono.scaled(factor), "outline of {text} in {variant}");
             compared += 1;
         }
     }
@@ -551,6 +575,7 @@ fn a_sequence_waits_for_its_parts_and_only_flag_letters_are_boxes() {
                     let (sequence, mut picture) = solid(parse(n));
                     picture.size = font.variant.draw.0;
                     picture.pixels = vec![Some([1, 2, 3]); picture.size * picture.size];
+                    picture.mono = solid_bitmap(picture.size);
                     (sequence, picture)
                 })
                 .collect();
@@ -595,12 +620,19 @@ fn a_sequence_waits_for_its_parts_and_only_flag_letters_are_boxes() {
     assert!(skipped[0].contains("emoji/1f44d-1f3fd.7.yaff") && skipped[0].contains("U+1F3FD"), "{skipped:?}");
 }
 
+fn solid_bitmap(size: usize) -> Bitmap {
+    let mut bitmap = Bitmap::new(size, size);
+    (0..size * size).for_each(|i| bitmap.set(i % size, i / size));
+    bitmap
+}
+
 fn solid(sequence: Vec<u32>) -> (Vec<u32>, Picture) {
     let picture = Picture {
         file: String::new(),
         line: 1,
         size: 14,
         pixels: vec![Some([1, 2, 3]); 196],
+        mono: solid_bitmap(14),
     };
     (sequence, picture)
 }
@@ -761,4 +793,137 @@ fn a_part_of_a_path_that_draws_nothing_is_refused() {
         let got = said(&drawn("16 16", &[&format!("Y fill path d=\"{path}\"")]));
         assert!(got[0].starts_with("emoji/a.yaff:8: error: ") && got[0].contains("draws nothing"), "{path}: {got:?}");
     }
+}
+
+/// Monochrome and colour pictures of `u+1f600` at 7, on a canvas of 6 where each coordinate is its
+/// own pixel line: `#` inked.
+fn sevens(palette: &str, rest: &str) -> (Vec<String>, Vec<String>) {
+    let temp = Temp::new("mono");
+    let text = format!("color.palette:\n{palette}color.canvas: 6 6\nu+1f600:\n    -\n\n{rest}");
+    write_source(&temp.0, "a.yaff", &text);
+    let (emoji, diags) = bitkodi::emoji::load(&temp.0, "");
+    assert!(diags.iter().all(|d| d.warning), "{diags:?}");
+    let picture = &emoji.sizes[&7][&vec![0x1F600]];
+    let colour = (0..7).map(|y| (0..7).map(|x| if picture.get(x, y).is_some() { '#' } else { '.' }).collect()).collect();
+    (picture.mono.text().lines().map(str::to_string).collect(), colour)
+}
+
+const TWO: &str = "    Y #ffcc33\n    K #332200\n";
+
+fn square(colour: char, paint: &str, from: u32, to: u32) -> String {
+    format!("        {colour} {paint} path d=\"M{from} {from} H{to} V{to} H{from} Z\"\n")
+}
+
+/// A fill is its outline, and a later fill hides what is under its whole area.
+#[test]
+fn a_later_fill_hides_the_outline_under_it() {
+    let shapes = format!("    color.shapes:\n{}{}", square('Y', "fill", 0, 4), square('K', "fill", 2, 6));
+    let (mono, colour) = sevens(TWO, &shapes);
+    assert_eq!(mono, ["#####..", "#...#..", "#.#####", "#.#...#", "###...#", "..#...#", "..#####"]);
+    assert_eq!(colour, ["#####..", "#####..", "#######", "#######", "#######", "..#####", "..#####"]);
+}
+
+/// Fills of one colour drawn in a row are one area: no edge runs inside it.
+#[test]
+fn fills_of_one_colour_are_outlined_together() {
+    let shapes = format!("    color.shapes:\n{}{}", square('Y', "fill", 0, 4), square('Y', "fill", 2, 6));
+    assert_eq!(sevens(TWO, &shapes).0, ["#####..", "#...#..", "#...###", "#.....#", "###...#", "..#...#", "..#####"]);
+}
+
+/// Lines are drawn as they are, and a fill drawn later hides them too.
+#[test]
+fn lines_are_kept_unless_a_later_fill_covers_them() {
+    let line = "        K line path d=\"M0 3 H6\"\n";
+    let shapes = format!("    color.shapes:\n{}{line}{}", square('Y', "fill", 0, 6), square('K', "fill", 2, 4));
+    assert_eq!(sevens(TWO, &shapes).0, ["#######", "#.....#", "#.###.#", "###.###", "#.###.#", "#.....#", "#######"]);
+}
+
+/// `knockout` inks the colour of the first shape and leaves every other colour empty; the colour
+/// picture is the same with and without it.
+#[test]
+fn knockout_cuts_the_drawing_out_of_a_solid_ground() {
+    let shapes = format!("    color.shapes:\n{}        K line path d=\"M1 3 H5\"\n", square('Y', "fill", 0, 6));
+    let (mono, colour) = sevens(TWO, &format!("    color.mono: knockout\n{shapes}"));
+    assert_eq!(mono, ["#######", "#######", "#######", "#.....#", "#######", "#######", "#######"]);
+    assert_eq!(colour, sevens(TWO, &shapes).1);
+    assert_eq!(colour, ["#######"; 7]);
+}
+
+/// Without shapes the monochrome picture is the outer edge and the rarer side of each border.
+#[test]
+fn a_bitmap_alone_is_outlined_along_its_colour_borders() {
+    let temp = Temp::new("mono-bitmap");
+    let rows = |dot: &str| format!("{}    {dot}\n{}", "    YYYYYYY\n".repeat(3), "    YYYYYYY\n".repeat(3));
+    write_source(&temp.0, "a.yaff", &format!("color.palette:\n{TWO}u+1f600@7x7:\n{}", rows("YYYKYYY")));
+    let (emoji, _) = bitkodi::emoji::load(&temp.0, "");
+    let mono = emoji.sizes[&7][&vec![0x1F600]].mono.text();
+    assert_eq!(
+        mono.lines().collect::<Vec<_>>(),
+        ["#######", "#.....#", "#.....#", "#..#..#", "#.....#", "#.....#", "#######"]
+    );
+}
+
+/// A `.mono` bitmap replaces the monochrome picture of its size and nothing else.
+#[test]
+fn a_mono_bitmap_covers_the_monochrome_picture_of_its_size_only() {
+    let temp = Temp::new("mono-over");
+    let shapes = drawn("16 16", &["Y fill ellipse cx=8 cy=8 rx=8 ry=8"]);
+    write_source(&temp.0, "a.yaff", &shapes);
+    let load = || bitkodi::emoji::load(&temp.0, "").0;
+    let before = load();
+    write_source(&temp.0, "b.yaff", &format!("u+1f600@7x7.mono:\n{}", "    @.....@\n".repeat(7)));
+    let after = load();
+    let of = |e: &bitkodi::emoji::Emoji, size: usize| e.sizes[&size][&vec![0x1F600]].clone();
+    assert_eq!(of(&after, 7).mono.text(), "#.....#\n".repeat(7));
+    assert_eq!(of(&after, 7).pixels, of(&before, 7).pixels);
+    assert_eq!((of(&after, 14).pixels, of(&after, 14).mono), (of(&before, 14).pixels, of(&before, 14).mono));
+}
+
+#[test]
+fn bad_monochrome_sources_are_named_by_file_and_line() {
+    let shapes = drawn("16 16", &["Y line path d=\"M0 0 H16\""]);
+    for (text, line, why) in [
+        (format!("u+1f600@7x7.mono:\n{}", "    @......\n".repeat(7)), 1, "goes with a colour picture"),
+        (
+            format!("color.palette:\n    Y #ffcc33\nu+1f600@7x7.mono:\n{}", "    Y......\n".repeat(7)),
+            4,
+            "is made of `@` and `.`",
+        ),
+        (shapes.replace("    color.shapes", "    color.mono: knockout\n    color.shapes"), 7, "has to be a `fill`"),
+        (
+            shapes.replace("    color.shapes", "    color.mono: solid\n    color.shapes"),
+            7,
+            "may take `color.mono: knockout`",
+        ),
+    ] {
+        let got = said(&text);
+        assert!(got[0].starts_with(&format!("emoji/a.yaff:{line}: error: ")) && got[0].contains(why), "{why}: {got:?}");
+    }
+}
+
+/// What the monochrome picture loses is told like a lost shape of the colour one, unless a `.mono`
+/// bitmap stands in; so is a monochrome picture with nothing in it.
+#[test]
+fn what_monochrome_loses_is_a_warning() {
+    let two = |text: String| text.replace("Y #ffcc33", "Y #ffcc33\n    K #332200");
+    let all = "M0 0 H16 V16 H0 Z";
+    // knockout, and the second colour covers the whole ground: colour shows it, monochrome nothing
+    let empty =
+        two(drawn("16 16", &[&format!("Y fill path d=\"{all}\""), &format!("K fill path d=\"{all}\"")])).replace("    color.shapes", "    color.mono: knockout\n    color.shapes");
+    assert_eq!(
+        said(&empty),
+        [14, 7].map(|n| format!("emoji/a.yaff:5: warning: the monochrome {n}x{n} picture is empty; draw a `@{n}x{n}.mono` bitmap"))
+    );
+    // two concentric rings of different colours fall on one lattice line at 7: the outer one is hidden
+    let rings = two(drawn("16 16", &["Y fill path d=\"M0 0 H16 V16 H0 Z\"", "K fill path d=\"M0.5 0.5 H15.5 V15.5 H0.5 Z\""]));
+    let got = said(&rings);
+    assert!(
+        got.contains(&"emoji/a.yaff:9: warning: this shape does not show at the monochrome 7x7; change it or draw a `@7x7.mono` bitmap".to_string()),
+        "{got:?}"
+    );
+    let temp = Temp::new("mono-stands-in");
+    write_source(&temp.0, "a.yaff", &rings);
+    write_source(&temp.0, "b.yaff", &format!("u+1f600@7x7.mono:\n{}", "    @@@@@@@\n".repeat(7)));
+    let told: Vec<String> = bitkodi::emoji::load(&temp.0, "").1.iter().map(ToString::to_string).collect();
+    assert!(told.iter().all(|d| !d.contains("monochrome 7x7")), "{told:?}");
 }

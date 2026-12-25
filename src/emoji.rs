@@ -5,10 +5,15 @@
 //! to every picture size, or a label ending in `@7x7` or `@14x14` with a bitmap of palette letters,
 //! which is that size's picture as it stands. U+FE0F says nothing about which emoji it is, so it
 //! may be written or left out.
+//!
+//! Every picture has a monochrome one beside it, for where colour is not drawn. The shapes give it
+//! too (`color.mono: knockout` inks the colour of the first shape and cuts the others out), and a
+//! label ending in `@7x7.mono` or `@14x14.mono` with a bitmap of `@` and `.` replaces it.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
+use crate::engine::Bitmap;
 use crate::raster::{self, Geometry, Shape};
 use crate::source::{self, Diag, Point};
 
@@ -183,6 +188,7 @@ pub struct Picture {
     pub line: usize,
     pub size: usize,
     pub pixels: Vec<Option<[u8; 3]>>,
+    pub mono: Bitmap,
 }
 
 impl Picture {
@@ -198,6 +204,7 @@ impl Picture {
             line: self.line,
             size,
             pixels: (0..size * size).map(|i| self.get(i % size / factor, i / size / factor)).collect(),
+            mono: self.mono.scaled(factor),
         }
     }
 }
@@ -233,6 +240,18 @@ impl Emoji {
             diags.push(Diag::warning(&format!("{prefix}emoji"), 1, message));
         }
         diags
+    }
+
+    /// The pictures of `sequence` in `size`, replacing any there.
+    fn put(&mut self, sequence: &Sequence, file: &str, line: usize, size: usize, pixels: Vec<Option<[u8; 3]>>, mono: Bitmap) {
+        let picture = Picture {
+            file: file.to_string(),
+            line,
+            size,
+            pixels,
+            mono,
+        };
+        self.sizes.entry(size).or_default().insert(sequence.clone(), picture);
     }
 
     /// What a variant draws: its picture size scaled up to its drawing area.
@@ -279,9 +298,12 @@ fn sequence(code_points: &[u32]) -> Result<Sequence, String> {
     Ok(sequence)
 }
 
+/// The picture a bitmap label stands for: its size, and whether it is the monochrome one.
+pub type Label = (usize, bool);
+
 /// A label without its `:`: YAFF character elements (`u+1f600`, `'😀'`) separated by commas,
-/// then `@7x7` or `@14x14` for a bitmap.
-pub fn parse_label(label: &str) -> Result<(Sequence, Option<usize>), String> {
+/// then `@7x7` or `@14x14` for a bitmap, with `.mono` after it for the monochrome one.
+pub fn parse_label(label: &str) -> Result<(Sequence, Option<Label>), String> {
     let mut code_points = Vec::new();
     let mut rest = label;
     loop {
@@ -306,12 +328,14 @@ pub fn parse_label(label: &str) -> Result<(Sequence, Option<usize>), String> {
     }
     let size = match rest.strip_prefix('@') {
         _ if rest.is_empty() => None,
-        Some(text) => Some(
-            SIZES
-                .into_iter()
-                .find(|&s| text == size_name(s))
-                .ok_or_else(|| format!("`@{text}` is not a picture size: use `@14x14` or `@7x7`"))?,
-        ),
+        Some(text) => {
+            let (size, mono) = text.strip_suffix(".mono").map_or((text, false), |size| (size, true));
+            let size = SIZES.into_iter().find(|&s| size == size_name(s));
+            Some((
+                size.ok_or_else(|| format!("`@{text}` is not a picture size: use `@14x14` or `@7x7`, with `.mono` for monochrome"))?,
+                mono,
+            ))
+        }
         None => return Err(format!("unexpected `{rest}` in the label `{label}`")),
     };
     Ok((sequence(&code_points)?, size))
@@ -353,13 +377,19 @@ fn lines(text: &str) -> Vec<Line<'_>> {
 
 /// What one label stands for.
 enum Drawing {
-    Shapes((f64, f64), Vec<Shape>),
+    Shapes {
+        canvas: (f64, f64),
+        shapes: Vec<Shape>,
+        /// monochrome inks the colour of the first shape and cuts the others out
+        knockout: bool,
+    },
     Bitmap(Vec<Option<[u8; 3]>>),
+    Mono(Bitmap),
 }
 
 struct Entry {
     sequence: Sequence,
-    size: Option<usize>,
+    size: Option<Label>,
     line: usize,
     drawing: std::rc::Rc<Drawing>,
 }
@@ -426,7 +456,7 @@ fn shape(header: &Header, canvas: (f64, f64), number: usize, text: &str) -> Resu
 }
 
 /// The glyph under the labels, starting at `lines[*at]`.
-fn drawing(file: &str, header: &Header, lines: &[Line], at: &mut usize, size: Option<usize>, label: usize) -> Result<Drawing, Diag> {
+fn drawing(file: &str, header: &Header, lines: &[Line], at: &mut usize, size: Option<Label>, label: usize) -> Result<Drawing, Diag> {
     let err = |line: usize, m: String| Diag::error(file, line, m);
     let indent = match lines.get(*at) {
         Some(l) if !l.indent.is_empty() => l.indent,
@@ -445,22 +475,25 @@ fn drawing(file: &str, header: &Header, lines: &[Line], at: &mut usize, size: Op
     }
     let empty = rows.len() == 1 && rows[0].text == "-";
     match size {
-        Some(size) => {
+        Some((size, mono)) => {
+            let at_size = if mono { format!("{}.mono", size_name(size)) } else { size_name(size) };
             if let Some(extra) = lines.get(*at).filter(|l| !l.indent.is_empty()) {
-                return Err(err(extra.number, format!("a `@{}` glyph is its bitmap alone, without properties", size_name(size))));
+                return Err(err(extra.number, format!("a `@{at_size}` glyph is its bitmap alone, without properties")));
             }
             if rows.len() != size {
-                return Err(err(label, format!("a `@{}` bitmap has {size} rows, this one {}", size_name(size), rows.len())));
+                return Err(err(label, format!("a `@{at_size}` bitmap has {size} rows, this one {}", rows.len())));
             }
             let mut pixels = Vec::new();
             for row in rows {
                 let length = row.text.chars().count();
                 if length != size {
-                    return Err(err(row.number, format!("this row is {length} long, a `@{}` row is {size}", size_name(size))));
+                    return Err(err(row.number, format!("this row is {length} long, a `@{at_size}` row is {size}")));
                 }
                 for c in row.text.chars() {
                     pixels.push(match c {
                         '.' => None,
+                        '@' if mono => Some([0; 3]),
+                        _ if mono => return Err(err(row.number, format!("a `@{at_size}` bitmap is made of `@` and `.`, got `{c}`"))),
                         _ => Some(header.colour(c).map_err(|m| err(row.number, m))?),
                     });
                 }
@@ -468,40 +501,75 @@ fn drawing(file: &str, header: &Header, lines: &[Line], at: &mut usize, size: Op
             if pixels.iter().all(Option::is_none) {
                 return Err(err(label, "every pixel is transparent".into()));
             }
-            Ok(Drawing::Bitmap(pixels))
+            if !mono {
+                return Ok(Drawing::Bitmap(pixels));
+            }
+            let mut bitmap = Bitmap::new(size, size);
+            for (i, _) in pixels.iter().enumerate().filter(|p| p.1.is_some()) {
+                bitmap.set(i % size, i / size);
+            }
+            Ok(Drawing::Mono(bitmap))
         }
         None => {
             if !empty {
                 let message = "a bitmap needs its size in the label (`@14x14` or `@7x7`); shapes go under the empty glyph `-`";
                 return Err(err(rows[0].number, message.into()));
             }
-            let property = lines.get(*at).filter(|l| l.indent == indent && l.text == "color.shapes:");
-            let property = property.ok_or_else(|| err(lines.get(*at).map_or(label, |l| l.number), "expected a blank line and `color.shapes:` after `-`".into()))?;
-            if !property.parted {
-                return Err(err(property.number, "a blank line parts the glyph from its properties".into()));
-            }
-            *at += 1;
-            let canvas = header
-                .canvas
-                .ok_or_else(|| err(property.number, "shapes need `color.canvas: WIDTH HEIGHT` at the top of the file".into()))?;
-            let mut shapes = Vec::new();
-            let mut inner = None;
-            while let Some(line) = lines.get(*at).filter(|l| !l.indent.is_empty()) {
-                if line.indent.len() <= indent.len() || !line.indent.starts_with(indent) || *inner.get_or_insert(line.indent) != line.indent {
-                    return Err(err(line.number, "shapes are indented alike, further than `color.shapes:`".into()));
+            let (mut knockout, mut shapes, mut after) = (None, None, label);
+            while let Some(property) = lines.get(*at).filter(|l| l.indent == indent && l.text.starts_with("color.")) {
+                if !property.parted && *at > 0 && lines[*at - 1].text == "-" {
+                    return Err(err(property.number, "a blank line parts the glyph from its properties".into()));
                 }
-                if line.text.starts_with('#') {
-                    return Err(err(line.number, "a comment starts in the first column".into()));
-                }
-                shapes.push(shape(header, canvas, line.number, line.text).map_err(|m| err(line.number, m))?);
                 *at += 1;
+                after = property.number;
+                match property.text.split_once(':').map(|(k, v)| (k, v.trim())) {
+                    Some(("color.mono", "knockout")) if knockout.is_none() => knockout = Some(property.number),
+                    Some(("color.shapes", "")) if shapes.is_none() => shapes = Some(shape_lines(file, header, lines, at, property)?),
+                    _ => return Err(err(property.number, "a glyph takes `color.shapes:` once, and may take `color.mono: knockout` once".into())),
+                }
             }
-            if shapes.is_empty() {
-                return Err(err(property.number, "no shapes under `color.shapes:`".into()));
+            let Some((canvas, shapes)) = shapes else {
+                let line = lines.get(*at).filter(|l| !l.indent.is_empty()).map_or(after, |l| l.number);
+                return Err(err(line, "expected a blank line and `color.shapes:` after `-`".into()));
+            };
+            if let Some(line) = knockout.filter(|_| !shapes[0].fill) {
+                return Err(err(line, "`knockout` inks the colour of the first shape, which has to be a `fill`".into()));
             }
-            Ok(Drawing::Shapes(canvas, shapes))
+            Ok(Drawing::Shapes {
+                canvas,
+                shapes,
+                knockout: knockout.is_some(),
+            })
         }
     }
+}
+
+/// The shape lines under `color.shapes:`, starting at `lines[*at]`, and the canvas they are on.
+fn shape_lines(file: &str, header: &Header, lines: &[Line], at: &mut usize, property: &Line) -> Result<((f64, f64), Vec<Shape>), Diag> {
+    let err = |line: usize, m: String| Diag::error(file, line, m);
+    let canvas = header
+        .canvas
+        .ok_or_else(|| err(property.number, "shapes need `color.canvas: WIDTH HEIGHT` at the top of the file".into()))?;
+    let mut shapes = Vec::new();
+    let mut inner = None;
+    while let Some(line) = lines.get(*at).filter(|l| !l.indent.is_empty()) {
+        if line.indent == property.indent && line.text.starts_with("color.") {
+            break;
+        }
+        let deeper = line.indent.len() > property.indent.len() && line.indent.starts_with(property.indent);
+        if !deeper || *inner.get_or_insert(line.indent) != line.indent {
+            return Err(err(line.number, "shapes are indented alike, further than `color.shapes:`".into()));
+        }
+        if line.text.starts_with('#') {
+            return Err(err(line.number, "a comment starts in the first column".into()));
+        }
+        shapes.push(shape(header, canvas, line.number, line.text).map_err(|m| err(line.number, m))?);
+        *at += 1;
+    }
+    if shapes.is_empty() {
+        return Err(err(property.number, "no shapes under `color.shapes:`".into()));
+    }
+    Ok((canvas, shapes))
 }
 
 /// Reads the `color.` property starting at `lines[*at]` into `header`.
@@ -603,44 +671,57 @@ fn parse(file: &str, text: &str) -> Result<Vec<Entry>, Diag> {
     Ok(entries)
 }
 
-/// Every picture the entries give, and a warning for each shape a size does not show.
-fn draw(entries: BTreeMap<(Sequence, Option<usize>), (String, Entry)>) -> (Emoji, Vec<Diag>) {
+/// Every picture the entries give, a warning for each shape a size does not show, and an error for
+/// a monochrome bitmap without a colour picture to go with.
+fn draw(entries: BTreeMap<(Sequence, Option<Label>), (String, Entry)>) -> (Emoji, Vec<Diag>) {
     let mut emoji = Emoji::default();
     let mut diags = Vec::new();
     // several labels may share one glyph; it is warned about once
     let mut warned = HashSet::new();
-    // shapes first (no size sorts first), then the bitmaps over them
-    for ((sequence, size), (file, entry)) in entries.iter().map(|(k, v)| (k.clone(), (&v.0, &v.1))) {
-        let mut put = |size: usize, pixels| {
-            let picture = Picture {
-                file: file.clone(),
-                line: entry.line,
-                size,
-                pixels,
-            };
-            emoji.sizes.entry(size).or_default().insert(sequence.clone(), picture);
-        };
-        match (&*entry.drawing, size) {
-            (Drawing::Bitmap(pixels), Some(size)) => put(size, pixels.clone()),
-            (Drawing::Shapes(canvas, shapes), _) => {
-                let visible = raster::shown(*canvas, shapes);
+    // shapes first (no size sorts first), then the bitmaps over them, colour before monochrome
+    for ((sequence, size), (file, entry)) in &entries {
+        match (&*entry.drawing, *size) {
+            (Drawing::Bitmap(pixels), Some((size, _))) => {
+                // shapes, where there are some, still give the monochrome picture
+                let drawn = emoji.sizes.get(&size).and_then(|p| p.get(sequence));
+                let mono = drawn.map_or_else(|| raster::outline_of(pixels, size), |p| p.mono.clone());
+                emoji.put(sequence, file, entry.line, size, pixels.clone(), mono);
+            }
+            (Drawing::Mono(mono), Some((size, _))) => match emoji.sizes.get_mut(&size).and_then(|p| p.get_mut(sequence)) {
+                Some(picture) => picture.mono = mono.clone(),
+                None => {
+                    let size = size_name(size);
+                    let message = format!("a `@{size}.mono` bitmap goes with a colour picture: draw shapes or a `@{size}` bitmap too");
+                    diags.push(Diag::error(file, entry.line, message));
+                }
+            },
+            (Drawing::Shapes { canvas, shapes, knockout }, _) => {
+                let visible = [raster::shown(*canvas, shapes), raster::shown_mono(*canvas, shapes, *knockout)];
                 for size in SIZES {
                     let (pixels, hidden) = raster::render(*canvas, shapes, size);
-                    put(size, pixels);
-                    if entries.contains_key(&(sequence.clone(), Some(size))) {
-                        continue;
-                    }
-                    for i in hidden.into_iter().filter(|i| visible.contains(i)) {
-                        let line = shapes[i].line;
-                        if warned.insert((file.clone(), line, size)) {
-                            let size = size_name(size);
-                            let message = format!("this shape does not show at {size}; change it or draw a `@{size}` bitmap");
-                            diags.push(Diag::warning(file, line, message));
+                    let (mono, hidden_mono) = raster::render_mono(*canvas, shapes, *knockout, size);
+                    let empty = mono.rows.iter().all(|&r| r == 0);
+                    emoji.put(sequence, file, entry.line, size, pixels, mono);
+                    for (mono, hidden) in [(false, hidden), (true, hidden_mono)] {
+                        if entries.contains_key(&(sequence.clone(), Some((size, mono)))) {
+                            continue;
+                        }
+                        let at_size = size_name(size) + if mono { ".mono" } else { "" };
+                        let name = if mono { format!("the monochrome {}", size_name(size)) } else { size_name(size) };
+                        if mono && empty && warned.insert((file.clone(), entry.line, size, mono)) {
+                            diags.push(Diag::warning(file, entry.line, format!("{name} picture is empty; draw a `@{at_size}` bitmap")));
+                        }
+                        for i in hidden.into_iter().filter(|i| visible[usize::from(mono)].contains(i)) {
+                            let line = shapes[i].line;
+                            if warned.insert((file.clone(), line, size, mono)) {
+                                let message = format!("this shape does not show at {name}; change it or draw a `@{at_size}` bitmap");
+                                diags.push(Diag::warning(file, line, message));
+                            }
                         }
                     }
                 }
             }
-            (Drawing::Bitmap(_), None) => unreachable!("a bitmap has a size"),
+            (Drawing::Bitmap(_) | Drawing::Mono(_), None) => unreachable!("a bitmap has a size"),
         }
     }
     (emoji, diags)
@@ -660,7 +741,7 @@ pub fn load(project: &Path, prefix: &str) -> (Emoji, Vec<Diag>) {
     };
     paths.sort();
     let mut diags = Vec::new();
-    let mut entries: BTreeMap<(Sequence, Option<usize>), (String, Entry)> = BTreeMap::new();
+    let mut entries: BTreeMap<(Sequence, Option<Label>), (String, Entry)> = BTreeMap::new();
     for path in paths {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if name.starts_with('.') {
@@ -690,6 +771,9 @@ pub fn load(project: &Path, prefix: &str) -> (Emoji, Vec<Diag>) {
         return (Emoji::default(), diags);
     }
     let (emoji, mut diags) = draw(entries);
+    if diags.iter().any(|d| !d.warning) {
+        return (Emoji::default(), diags);
+    }
     diags.extend(notices(&emoji));
     (emoji, diags)
 }

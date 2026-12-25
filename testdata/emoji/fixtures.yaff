@@ -82,3 +82,22 @@ u+1f3e0:
         B fill path d="M9 9 H12 V12 H9 Z"
         K line path d="M7 16 V13 H9 V16"
         K line path d="M2 7 V16 H14 V7"
+
+# 표지: 바탕을 칠하고 속 그림을 뚫는다
+u+2705:
+    -
+
+    color.mono: knockout
+    color.shapes:
+        O fill path d="M1 1 H15 V15 H1 Z"
+        W line path d="M4 8 L7 11 L12 5"
+
+# 7의 단색은 선이 뭉개져 손으로 덮는다
+u+1f3e0@7x7.mono:
+    ...@...
+    ..@.@..
+    .@...@.
+    @@@@@@@
+    .@...@.
+    .@.@.@.
+    .@@@@@.
