@@ -147,6 +147,11 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, draw: (usize, usize), missi
             ligatures.entry(spelling[0]).or_default().push((spelling[1..].to_vec(), glyph));
         }
     }
+    // CoreText does not take every pair from cmap 14 (not U+00A9 U+FE0F), so it is a ligature too
+    for (c, &colour) in &presented {
+        longest = longest.max(2);
+        ligatures.entry(cmap[c]).or_default().push((vec![cmap[&VS16]], colour));
+    }
     for set in ligatures.values_mut() {
         set.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
     }
