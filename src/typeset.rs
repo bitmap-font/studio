@@ -936,6 +936,30 @@ fn contacts(project: &Project, syllable: &Composed) -> [u32; 6] {
     met
 }
 
+/// Whether a whole row is blank under the ink of an onset lying above its vowel, and above the ink
+/// of the coda; true where there is no such part. Parts that do not meet may still lack the second:
+/// a stem that ends right over the open top of a ㅂ makes it ㅁ.
+fn blank_rows(syllable: &Composed) -> [bool; 2] {
+    let rows = &syllable.bitmap.rows;
+    let mut blank = [true; 2];
+    for (r, p) in &syllable.parts {
+        let columns = columns(r);
+        let inked = |&y: &usize| rows[y] & columns != 0;
+        match p.form {
+            Form::Below => {
+                let last = (r.y..r.y + r.h).rev().find(inked);
+                blank[0] = last.and_then(|y| rows.get(y + 1)).is_some_and(|row| row & columns == 0);
+            }
+            Form::Coda => {
+                let first = (r.y..r.y + r.h).find(inked);
+                blank[1] = first.is_some_and(|y| y > 0 && rows[y - 1] == 0);
+            }
+            Form::Side | Form::Vowel => {}
+        }
+    }
+    blank
+}
+
 /// The columns of a box, as the bits of a bitmap row.
 fn columns(r: &Rect) -> u32 {
     (((1u64 << r.w) - 1) << r.x) as u32
@@ -953,6 +977,8 @@ struct Standing {
     nearest: u32,
     /// where the parts of each syllable meet, see [`contacts`]
     contacts: Vec<[u32; 6]>,
+    /// whether the coda has a blank row above, see [`blank_rows`]
+    parted: Vec<bool>,
     /// syllables of another vowel or coda no more than `NEAR` pixels from one of these
     alike_elsewhere: usize,
 }
@@ -970,6 +996,7 @@ impl Standing {
             alike: between.iter().filter(|&&d| d <= NEAR).count(),
             nearest: between.into_iter().min().expect("19 onsets"),
             contacts: syllables.iter().map(|c| contacts(project, c)).collect(),
+            parted: syllables.iter().map(|c| blank_rows(c)[1]).collect(),
             alike_elsewhere: (syllables.iter().zip(neighbors))
                 .map(|(c, others)| others.iter().filter(|other| apart(&c.bitmap, other) <= NEAR).count())
                 .sum(),
@@ -981,8 +1008,9 @@ impl Standing {
 /// they show in it, it draws every syllable, hides no stroke, fills no part of several strokes and
 /// repeats no picture, neither among its own nor of those `taken` elsewhere. Against `before`, no syllable
 /// turns unreadable or closed or has more strokes drawn thinner than the pen, no two parts meet
-/// along more edges, no more onsets look alike and none closer than the closest did, up to `NEAR`,
-/// and there are no more look-alikes among the `neighbors`.
+/// along more edges, no coda loses the blank row above it, no more onsets look alike and none
+/// closer than the closest did, up to `NEAR`, and there are no more look-alikes among the
+/// `neighbors`.
 ///
 /// Nearly every frame fails, so this stops at the first syllable that does, cheapest checks first;
 /// the counts only grow with each syllable, so stopping there changes no answer.
@@ -1017,7 +1045,7 @@ fn may_replace(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame, tak
         if lost || solid || !shows_side_strokes(project, &c) {
             return false;
         }
-        if contacts(project, &c).iter().zip(&before.contacts[i]).any(|(now, then)| now > then) {
+        if contacts(project, &c).iter().zip(&before.contacts[i]).any(|(now, then)| now > then) || (before.parted[i] && !blank_rows(&c)[1]) {
             return false;
         }
         if !before.closed[i] && !audit::lost_insides_of(&c.bitmap, &c.parts).is_empty() {
@@ -1200,11 +1228,48 @@ fn show_side_strokes(pieces: &mut Pieces, keys: &[Key], drawn: &mut HashMap<Vowe
     }
 }
 
+/// [`told_apart`] for a pen that may leave no blank between parts, where the penalties for
+/// look-alikes can outweigh the one for touching. It takes only frames that, onset by onset, part no
+/// less than the cheapest does: no two parts meet along more edges (see [`contacts`]) and the coda
+/// keeps the blank row above it (see [`blank_rows`]); the cheapest itself always is one. But the
+/// choice among all frames stays where this one would give up a blank row that it has, under an
+/// onset or above a coda: then one blank is only traded for another.
+fn told_apart_unjoined(pieces: &mut Pieces, key: VowelCoda, stages: [Option<char>; 3], ranked: &[Ranked], syllables: (&HashMap<VowelCoda, Row>, &Chosen)) -> Ranked {
+    let least: Vec<Option<([u32; 6], bool)>> = ONSETS
+        .iter()
+        .map(|&onset| compose(pieces, onset, stages, ranked[0].0).ok().map(|c| (contacts(pieces.project, &c), blank_rows(&c)[1])))
+        .collect();
+    let unjoined = told_apart(pieces, key, stages, ranked, syllables, |pieces, frame| {
+        ONSETS.iter().zip(&least).all(|(&onset, least)| match compose(pieces, onset, stages, frame) {
+            Ok(c) => least.is_none_or(|(most, parted)| (!parted || blank_rows(&c)[1]) && contacts(pieces.project, &c).iter().zip(most).all(|(&now, then)| now <= then)),
+            // a part without room has paid for itself in the frame's cost, but not where it had room
+            Err(_) => least.is_none(),
+        })
+    })
+    .expect("the cheapest frame takes part");
+    // the blank rows of every syllable in a frame
+    let blanks = |pieces: &mut Pieces, frame| ONSETS.map(|onset| compose(pieces, onset, stages, frame).ok().map(|c| blank_rows(&c)));
+    let has = blanks(pieces, unjoined.0);
+    // a choice with every blank row gives none up, and the other choice need not be made
+    if has.iter().flatten().all(|&blank| blank == [true; 2]) {
+        return unjoined;
+    }
+    let free = told_apart(pieces, key, stages, ranked, syllables, |_, _| true).expect("every frame takes part");
+    let gives_up = (blanks(pieces, free.0).into_iter().zip(has)).any(|(had, has)| had.zip(has).is_some_and(|(had, has)| had.iter().zip(has).any(|(&had, has)| had && !has)));
+    if gives_up {
+        free
+    } else {
+        unjoined
+    }
+}
+
 /// A vowel and coda with their parts and every frame for them.
 type Key = (VowelCoda, [Option<char>; 3], Vec<Ranked>);
 
 /// One frame per vowel and coda: the cheapest for all onsets, and with a thick pen the best told
-/// apart (see [`told_apart`]) among those showing its side strokes (see [`show_side_strokes`]). `Err` is a syllable no frame has boxes for.
+/// apart (see [`told_apart`]), where parts may touch without joining them more (see
+/// [`told_apart_unjoined`]), among those showing its side strokes (see [`show_side_strokes`]).
+/// `Err` is a syllable no frame has boxes for.
 fn choose_frames(pieces: &mut Pieces) -> Result<Chosen, char> {
     let project = pieces.project;
     let mut keys = Vec::new();
@@ -1229,7 +1294,10 @@ fn choose_frames(pieces: &mut Pieces) -> Result<Chosen, char> {
     let mut chosen = Chosen::new();
     for (key, stages, ranked) in &keys {
         let (frame, penalty, total) = if thick {
-            told_apart(pieces, *key, *stages, ranked, (&drawn, &chosen), |_, _| true).expect("every frame takes part")
+            match pieces.variant.pen.min_gap {
+                0 => told_apart_unjoined(pieces, *key, *stages, ranked, (&drawn, &chosen)),
+                _ => told_apart(pieces, *key, *stages, ranked, (&drawn, &chosen), |_, _| true).expect("every frame takes part"),
+            }
         } else {
             ranked[0]
         };
