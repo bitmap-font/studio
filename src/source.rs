@@ -114,6 +114,82 @@ impl Shape {
     }
 }
 
+/// The `d="..."` of a path: one list of points for each run of lines, without zero-length steps.
+/// `point` accepts or refuses every coordinate pair.
+pub fn path(attrs: &str, point: &mut impl FnMut(f64, f64) -> Result<Point, String>) -> Result<Vec<Vec<Point>>, String> {
+    let d = attrs.trim().strip_prefix("d=\"").and_then(|v| v.strip_suffix('"')).ok_or("path must be `path d=\"...\"`")?;
+    let mut spaced = String::new();
+    for c in d.chars() {
+        if c.is_ascii_alphabetic() {
+            spaced.extend([' ', c, ' ']);
+        } else {
+            spaced.push(if c == ',' { ' ' } else { c });
+        }
+    }
+    let commands: Vec<&str> = spaced.split_whitespace().collect();
+    let mut i = 0;
+    let (mut at, mut start): (Option<Point>, Option<Point>) = (None, None);
+    let mut runs: Vec<Vec<Point>> = Vec::new();
+    while i < commands.len() {
+        let c = commands[i];
+        let arity = match c {
+            "M" | "L" => 2,
+            "H" | "V" => 1,
+            "Z" => 0,
+            _ => return Err(format!("unsupported path command `{c}` (M, L, H, V, Z)")),
+        };
+        let mut args = [0.0; 2];
+        for (k, slot) in args.iter_mut().enumerate().take(arity) {
+            let t = commands.get(i + 1 + k).ok_or_else(|| format!("`{c}` needs {arity} number(s)"))?;
+            *slot = t.parse().map_err(|_| format!("expected a number, got `{t}`"))?;
+        }
+        i += 1 + arity;
+        if c == "M" {
+            let p = point(args[0], args[1])?;
+            at = Some(p);
+            start = Some(p);
+            runs.push(vec![p]);
+            continue;
+        }
+        let from = at.ok_or("path must start with M")?;
+        let to = match c {
+            "L" => point(args[0], args[1])?,
+            "H" => point(args[0], from.1)?,
+            "V" => point(from.0, args[0])?,
+            _ => start.expect("set with `at`"),
+        };
+        if to != from {
+            runs.last_mut().expect("opened by M").push(to);
+        }
+        at = Some(to);
+    }
+    runs.retain(|r| r.len() > 1);
+    if runs.is_empty() {
+        return Err("path draws nothing".into());
+    }
+    Ok(runs)
+}
+
+/// `cx= cy= rx= ry=` as the corners of the bounding box.
+pub fn ellipse(attrs: &str, point: &mut impl FnMut(f64, f64) -> Result<Point, String>) -> Result<(Point, Point), String> {
+    let mut values = [None; 4];
+    for attr in attrs.split_whitespace() {
+        let parsed = attr.split_once('=').and_then(|(k, v)| {
+            let k = ["cx", "cy", "rx", "ry"].iter().position(|n| *n == k)?;
+            Some((k, v.trim_matches('"').parse::<f64>().ok()?))
+        });
+        let (k, v) = parsed.ok_or_else(|| format!("bad ellipse attribute `{attr}`"))?;
+        values[k] = Some(v);
+    }
+    let [Some(cx), Some(cy), Some(rx), Some(ry)] = values else {
+        return Err("ellipse needs cx, cy, rx, ry".into());
+    };
+    if rx <= 0.0 || ry <= 0.0 {
+        return Err("ellipse radii must be positive".into());
+    }
+    Ok((point(cx - rx, cy - ry)?, point(cx + rx, cy + ry)?))
+}
+
 pub fn parse(file: &str, text: &str) -> Result<(Shape, Vec<Diag>), Diag> {
     let err = |line: usize, m: String| Diag::error(file, line, m);
     let (mut width, mut height, mut rest) = (None, None, None);
@@ -156,9 +232,9 @@ pub fn parse(file: &str, text: &str) -> Result<(Shape, Vec<Diag>), Diag> {
             (Some(w), Some(h)) => (w, h),
             _ => return Err(err(n, "header must declare width and height".into())),
         };
-        let mut point = |x: f64, y: f64| -> Result<Point, Diag> {
+        let mut point = |x: f64, y: f64| -> Result<Point, String> {
             if !(0.0..=width).contains(&x) || !(0.0..=height).contains(&y) {
-                return Err(err(n, format!("point ({x}, {y}) is outside the {width}x{height} canvas")));
+                return Err(format!("point ({x}, {y}) is outside the {width}x{height} canvas"));
             }
             for (list, v) in [(&mut xs, x), (&mut ys, y)] {
                 if !list.iter().any(|(o, _)| *o == v) {
@@ -168,75 +244,12 @@ pub fn parse(file: &str, text: &str) -> Result<(Shape, Vec<Diag>), Diag> {
             Ok((x, y))
         };
         if let Some(rest) = line.strip_prefix("path ") {
-            let d = rest
-                .trim()
-                .strip_prefix("d=\"")
-                .and_then(|v| v.strip_suffix('"'))
-                .ok_or_else(|| err(n, "path must be `path d=\"...\"`".into()))?;
-            let mut spaced = String::new();
-            for c in d.chars() {
-                if c.is_ascii_alphabetic() {
-                    spaced.extend([' ', c, ' ']);
-                } else {
-                    spaced.push(if c == ',' { ' ' } else { c });
-                }
-            }
-            let commands: Vec<&str> = spaced.split_whitespace().collect();
-            let mut i = 0;
-            let (mut at, mut start): (Option<Point>, Option<Point>) = (None, None);
-            let before = strokes.len();
-            while i < commands.len() {
-                let c = commands[i];
-                let arity = match c {
-                    "M" | "L" => 2,
-                    "H" | "V" => 1,
-                    "Z" => 0,
-                    _ => return Err(err(n, format!("unsupported path command `{c}` (M, L, H, V, Z)"))),
-                };
-                let mut args = [0.0; 2];
-                for (k, slot) in args.iter_mut().enumerate().take(arity) {
-                    let t = commands.get(i + 1 + k).ok_or_else(|| err(n, format!("`{c}` needs {arity} number(s)")))?;
-                    *slot = t.parse().map_err(|_| err(n, format!("expected a number, got `{t}`")))?;
-                }
-                i += 1 + arity;
-                if c == "M" {
-                    let p = point(args[0], args[1])?;
-                    at = Some(p);
-                    start = Some(p);
-                    continue;
-                }
-                let from = at.ok_or_else(|| err(n, "path must start with M".into()))?;
-                let to = match c {
-                    "L" => point(args[0], args[1])?,
-                    "H" => point(args[0], from.1)?,
-                    "V" => point(from.0, args[0])?,
-                    _ => start.expect("set with `at`"),
-                };
-                if to != from {
-                    strokes.push(Stroke::Segment(from, to));
-                }
-                at = Some(to);
-            }
-            if strokes.len() == before {
-                return Err(err(n, "path draws nothing".into()));
+            for points in path(rest, &mut point).map_err(|m| err(n, m))? {
+                strokes.extend(points.windows(2).map(|w| Stroke::Segment(w[0], w[1])));
             }
         } else if let Some(attrs) = line.strip_prefix("ellipse ") {
-            let mut values = [None; 4];
-            for attr in attrs.split_whitespace() {
-                let parsed = attr.split_once('=').and_then(|(k, v)| {
-                    let k = ["cx", "cy", "rx", "ry"].iter().position(|n| *n == k)?;
-                    Some((k, v.trim_matches('"').parse::<f64>().ok()?))
-                });
-                let (k, v) = parsed.ok_or_else(|| err(n, format!("bad ellipse attribute `{attr}`")))?;
-                values[k] = Some(v);
-            }
-            let [Some(cx), Some(cy), Some(rx), Some(ry)] = values else {
-                return Err(err(n, "ellipse needs cx, cy, rx, ry".into()));
-            };
-            if rx <= 0.0 || ry <= 0.0 {
-                return Err(err(n, "ellipse radii must be positive".into()));
-            }
-            strokes.push(Stroke::Ellipse(point(cx - rx, cy - ry)?, point(cx + rx, cy + ry)?));
+            let (a, b) = ellipse(attrs, &mut point).map_err(|m| err(n, m))?;
+            strokes.push(Stroke::Ellipse(a, b));
         } else {
             return Err(err(n, format!("expected `path` or `ellipse`, got `{line}`")));
         }
