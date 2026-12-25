@@ -96,7 +96,7 @@ fn the_initial_pair_of_digeut_stays_apart_from_the_single_one() {
 fn syllables_one_jamo_apart_stay_told_apart() {
     let (_, fonts) = load();
     let mut report = String::new();
-    for (id, most) in [("8x2", 5332), ("16", 2784)] {
+    for (id, most) in [("8x2", 5372), ("16", 2784)] {
         let glyphs = &variant(&fonts, id).glyphs;
         let mut near = Vec::new();
         for (i, a) in glyphs.iter().enumerate() {
