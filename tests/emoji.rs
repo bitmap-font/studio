@@ -1,5 +1,5 @@
-//! Emoji: the pictures that come out of FreeType (COLR) and of the SVG documents are the PNGs, and
-//! HarfBuzz reaches them through cmap 12 and 14 and the ligatures.
+//! Emoji: the pictures that come out of FreeType (COLR) and of the SVG documents are those of the
+//! sources, and HarfBuzz reaches them through cmap 12 and 14 and the ligatures.
 
 mod common;
 
@@ -37,13 +37,38 @@ fn picture(size: usize, seed: usize) -> Image {
         .collect()
 }
 
-fn write_png(path: &Path, image: &Image) {
-    let (w, h) = (image[0].len() as u32, image.len() as u32);
-    let data: Vec<u8> = image.iter().flatten().flat_map(|p| p.map_or([9, 9, 9, 0], |[r, g, b]| [r, g, b, 255])).collect();
-    let mut encoder = png::Encoder::new(std::fs::File::create(path).unwrap(), w, h);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header().unwrap().write_image_data(&data).unwrap();
+/// The palette of `COLOURS`; a file made of it has its first label on line 7.
+fn palette() -> String {
+    let colours: String = COLOURS.iter().map(|(c, [r, g, b])| format!("    {} #{r:02x}{g:02x}{b:02x}\n", *c as char)).collect();
+    format!("color.palette:\n{colours}")
+}
+
+/// `1f44d-1f3fd` as a YAFF label.
+fn label(name: &str) -> String {
+    name.split('-').map(|c| format!("u+{c}")).collect::<Vec<_>>().join(", ")
+}
+
+/// A source file holding `image` as the bitmap of `name` in its size.
+fn bitmap(name: &str, image: &Image) -> String {
+    let rows: String = image
+        .iter()
+        .map(|row| {
+            let letters = row.iter().map(|p| p.map_or('.', |rgb| COLOURS.iter().find(|c| c.1 == rgb).unwrap().0 as char));
+            format!("    {}\n", letters.collect::<String>())
+        })
+        .collect();
+    let size = image.len();
+    format!("{}{}@{size}x{size}:\n{rows}", palette(), label(name))
+}
+
+fn write_source(project: &Path, file: &str, text: &str) {
+    std::fs::create_dir_all(project.join("emoji")).unwrap();
+    std::fs::write(project.join("emoji").join(file), text).unwrap();
+}
+
+/// `name` drawn as `image`, in `emoji/<name>.<size>.yaff`.
+fn write_picture(project: &Path, name: &str, image: &Image) {
+    write_source(project, &format!("{name}.{}.yaff", image.len()), &bitmap(name, image));
 }
 
 /// Drawn in both sizes. The keycap waits: the font has no `1`.
@@ -77,13 +102,11 @@ fn project(tag: &str) -> Temp {
     let temp = Temp::new(tag);
     copy_project(&temp.0);
     for size in [14, 7] {
-        let folder = temp.0.join(format!("emoji/{size}x{size}"));
-        std::fs::create_dir_all(&folder).unwrap();
         for (seed, name) in NAMES.iter().enumerate() {
-            write_png(&folder.join(format!("{name}.png")), &picture(size, seed));
+            write_picture(&temp.0, name, &picture(size, seed));
         }
     }
-    write_png(&temp.0.join(format!("emoji/14x14/{ONE_SIZE}.png")), &picture(14, NAMES.len()));
+    write_picture(&temp.0, ONE_SIZE, &picture(14, NAMES.len()));
     temp
 }
 
@@ -231,6 +254,24 @@ fn inside(contours: &[Vec<(i32, i32)>], x: f64, y: f64) -> bool {
     winding != 0
 }
 
+/// The pixels of an SVG glyph, checking on the way that the layers leave no seam.
+fn svg_image(svg: &str, side: usize, unit: i32) -> Image {
+    let drawn = paths(svg);
+    let mut image: Image = vec![vec![None; side]; side];
+    for (y, row) in image.iter_mut().enumerate() {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            // the drawing area ends at the baseline
+            let (px, py) = ((x as f64 + 0.5) * unit as f64, (y as f64 + 0.5 - side as f64) * unit as f64);
+            let painted: Vec<bool> = drawn.iter().map(|p| inside(&p.1, px, py)).collect();
+            let top = painted.iter().rposition(|&p| p);
+            // no seams: whatever is painted is painted by every layer below as well
+            assert!(top.is_none_or(|top| painted[..top].iter().all(|&p| p)), "({x}, {y})");
+            *pixel = top.map(|i| drawn[i].0);
+        }
+    }
+    image
+}
+
 #[test]
 fn colr_and_svg_draw_the_pictures_and_shaping_reaches_them() {
     let temp = project("emoji");
@@ -267,19 +308,7 @@ fn colr_and_svg_draw_the_pictures_and_shaping_reaches_them() {
             let want = expected(variant, emoji);
             assert_eq!(freetype_image(&face, glyph, side), want, "COLR of {text:?} in {name}");
 
-            let drawn = paths(&shaper.svg(glyph));
-            let mut image: Image = vec![vec![None; side]; side];
-            for (y, row) in image.iter_mut().enumerate() {
-                for (x, pixel) in row.iter_mut().enumerate() {
-                    // the drawing area ends at the baseline
-                    let (px, py) = ((x as f64 + 0.5) * unit as f64, (y as f64 + 0.5 - side as f64) * unit as f64);
-                    let painted: Vec<bool> = drawn.iter().map(|p| inside(&p.1, px, py)).collect();
-                    let top = painted.iter().rposition(|&p| p);
-                    // no seams: whatever is painted is painted by every layer below as well
-                    assert!(top.is_none_or(|top| painted[..top].iter().all(|&p| p)), "{text:?} ({x}, {y}) in {name}");
-                    *pixel = top.map(|i| drawn[i].0);
-                }
-            }
+            let image = svg_image(&shaper.svg(glyph), side, unit);
             assert_eq!(image, want, "SVG of {text:?} in {name}");
         }
 
@@ -311,10 +340,8 @@ fn colr_and_svg_draw_the_pictures_and_shaping_reaches_them() {
 fn colours_that_touch_leave_no_seam() {
     let temp = Temp::new("seam");
     copy_project(&temp.0);
-    let folder = temp.0.join("emoji/14x14");
-    std::fs::create_dir_all(&folder).unwrap();
     let halves: Image = (0..14).map(|y| (0..14).map(|x| Some(COLOURS[usize::from(x + y > 13)].1)).collect()).collect();
-    write_png(&folder.join("1f600.png"), &halves);
+    write_picture(&temp.0, "1f600", &halves);
     let out = Temp::new("seam-out");
     assert!(run(&["build", temp.0.to_str().unwrap(), "--out", out.0.to_str().unwrap()]).status.success());
     let library = freetype::Library::init().unwrap();
@@ -330,38 +357,137 @@ fn colours_that_touch_leave_no_seam() {
 }
 
 #[test]
-fn bad_pictures_are_named_with_the_reason() {
-    let check = |file: &str, image: &Image| {
+fn bad_sources_are_named_by_file_and_line() {
+    let check = |text: &str| {
         let temp = project("bad");
-        let path = temp.0.join("emoji").join(file);
-        write_png(&path, image);
+        write_source(&temp.0, "zz.yaff", text);
         let out = run(&["check", temp.0.to_str().unwrap()]);
-        let text = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert_eq!(out.status.code(), Some(1), "{text}");
-        let line = text.lines().find(|l| l.contains("error:")).unwrap().to_string();
-        assert!(line.contains(file), "{line}");
+        let all = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{all}");
+        let line = all.lines().find(|l| l.contains("error:")).unwrap().to_string();
+        println!("{}", line.split_once("emoji/").map_or(line.as_str(), |l| l.1));
         line
     };
-    let wrong = check("14x14/1f601.png", &picture(7, 0));
-    assert!(wrong.contains("is 7x7, the 14x14 folder takes 14x14"), "{wrong}");
+    let head = "color.palette:\n    Y #ffcc33\ncolor.canvas: 16 16\n";
+    let shapes = |label: &str, shape: &str| format!("{head}{label}:\n    -\n\n    color.shapes:\n        {shape}\n");
+    let rows = |label: &str, odd: &str| format!("{head}{label}:\n{}    {odd}\n", "    YYYYYYY\n".repeat(6));
+    let square = "Y fill path d=\"M0 0 H16 V16 H0 Z\"";
+    for (text, line, why) in [
+        (shapes("u+1f601", "Q fill ellipse cx=8 cy=8 rx=8 ry=8"), 8, "no colour `Q` in color.palette"),
+        (rows("u+1f601@7x7", "YYYQYYY"), 11, "no colour `Q` in color.palette"),
+        (rows("u+1f601@7x7", "YYYYYY"), 11, "this row is 6 long, a `@7x7` row is 7"),
+        (rows("u+1f601@14x14", "YYYYYYY"), 4, "a `@14x14` bitmap has 14 rows, this one 7"),
+        (shapes("u+1f601", "Y line path d=\"M0 0 H17\""), 8, "point (17, 0) is outside the 16x16 canvas"),
+        (shapes("u+1f601", "Y fill ellipse cx=2 cy=8 rx=4 ry=4"), 8, "point (-2, 4) is outside the 16x16 canvas"),
+        (
+            shapes("'❤️'", square) + "u+2764:\n    -\n\n    color.shapes:\n        Y fill path d=\"M0 0 H16 Z\"\n",
+            9,
+            "is the same emoji as",
+        ),
+        (rows("u+1f601@8x8", "YYYYYYY"), 4, "`@8x8` is not a picture size"),
+        (rows("u+1f601@7x7@7x7", "YYYYYYY"), 4, "`@7x7@7x7` is not a picture size"),
+        (shapes("smile", square), 4, "is not a character label"),
+        (format!("{head}u+1f601:\n    YY\n    YY\n"), 5, "a bitmap needs its size in the label"),
+        (format!("{head}u+1f601@7x7:\n{}", "    .......\n".repeat(7)), 4, "every pixel is transparent"),
+        (format!("{head}u+1f601:\n    -\n    color.shapes:\n        {square}\n"), 6, "a blank line parts"),
+        (
+            format!("{head}u+1f601:\n    -\n\n    color.shapes:\n        # no\n        {square}\n"),
+            8,
+            "a comment starts in the first column",
+        ),
+        ("color.palette:\n    Y yellow\n".to_string(), 2, "a colour is a letter or digit and `#rrggbb`"),
+    ] {
+        let got = check(&text);
+        assert!(got.contains(&format!("emoji/zz.yaff:{line}: error: ")) && got.contains(why), "{why} at {line}: {got}");
+    }
 
-    let temp = Temp::new("alpha");
-    let translucent = temp.0.join("p.png");
-    let mut encoder = png::Encoder::new(std::fs::File::create(&translucent).unwrap(), 7, 7);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.write_header().unwrap().write_image_data(&[128; 7 * 7 * 4]).unwrap();
-    let project_with = project("translucent");
-    std::fs::copy(&translucent, project_with.0.join("emoji/7x7/1f601.png")).unwrap();
-    let out = run(&["check", project_with.0.to_str().unwrap()]);
-    let text = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{text}");
-    assert!(text.contains("7x7/1f601.png:1: error: pixel (0, 0) has alpha 128"), "{text}");
+    // and the same emoji in two files
+    let twice = check(&format!("{}{}@7x7:\n{}", head, "u+2764", "    YYYYYYY\n".repeat(7)));
+    assert!(twice.contains("zz.yaff:4: error: is the same emoji as") && twice.contains("2764-fe0f.7.yaff:7"), "{twice}");
+}
 
-    let name = check("7x7/smile.png", &picture(7, 0));
-    assert!(name.contains("`smile` is not a code point in hex"), "{name}");
+/// Shapes give both sizes; a bitmap replaces them in its own size only. Labels may be quoted, stacked
+/// or spelled out, and comments may stand anywhere in the first column.
+#[test]
+fn a_sized_bitmap_covers_the_shapes_in_that_size_only() {
+    let temp = Temp::new("override");
+    let shapes = "color.palette:\n    Y #ffcc33\n    K #332200\ncolor.canvas: 16 16\n\n\
+                  '😀':\nu+1f601:\n    -\n\n    color.shapes:\n# between the shapes\n        \
+                  Y fill ellipse cx=8 cy=8 rx=8 ry=8\n        K line path d=\"M5 5 V7\"\n";
+    write_source(&temp.0, "a.yaff", shapes);
+    let load = || {
+        let (emoji, diags) = bitkodi::emoji::load(&temp.0, "");
+        assert_eq!(diags, []);
+        emoji
+    };
+    let drawn = load();
+    let sevens = |e: &bitkodi::emoji::Emoji| e.sizes[&7][&vec![0x1F600]].pixels.clone();
+    let fourteens = |e: &bitkodi::emoji::Emoji| e.sizes[&14][&vec![0x1F600]].pixels.clone();
+    assert_eq!(sevens(&drawn), drawn.sizes[&7][&vec![0x1F601]].pixels);
 
-    let twice = check("7x7/2764.png", &picture(7, 0));
-    assert!(twice.contains("is the same emoji as") && twice.contains("2764-fe0f.png"), "{twice}");
+    // one colour only: it cannot be what the shapes give
+    let palette = "color.palette:\n    Y #ffcc33\n";
+    write_source(&temp.0, "b.yaff", &format!("{palette}u+1f600@7x7:\n{}", "    Y.....Y\n".repeat(7)));
+    let covered = load();
+    let row = [Some([255, 204, 51]), None, None, None, None, None, Some([255, 204, 51])];
+    assert_eq!(sevens(&covered), row.repeat(7));
+    assert_eq!(fourteens(&covered), fourteens(&drawn));
+    assert_eq!(covered.sizes[&7][&vec![0x1F601]].pixels, sevens(&drawn));
+}
+
+/// A shape a size cannot show is named with that size, unless a bitmap stands in for it there or
+/// the drawing hides it itself.
+#[test]
+fn a_shape_that_a_size_loses_is_a_warning() {
+    let temp = Temp::new("lost");
+    // the dot is on the same lattice line as the edge of the bar over it at 7, not at 14
+    let text = "color.palette:\n    Y #ffcc33\n    K #332200\ncolor.canvas: 16 16\nu+1f600:\n    -\n\n    color.shapes:\n        \
+                Y fill path d=\"M0 0 H16 V16 H0 Z\"\n        \
+                K fill path d=\"M7 7 H8 V8 H7 Z\"\n        \
+                Y fill path d=\"M8.5 6 H10 V9 H8.5 Z\"\n        \
+                Y fill path d=\"M2 2 H4 V4 H2 Z\"\n";
+    write_source(&temp.0, "a.yaff", text);
+    let messages = || bitkodi::emoji::load(&temp.0, "").1.iter().map(ToString::to_string).collect::<Vec<_>>();
+    // the last shape repaints what is there already, which the drawing does not show either
+    assert_eq!(messages(), ["emoji/a.yaff:10: warning: this shape does not show at 7x7; change it or draw a `@7x7` bitmap"]);
+    let palette = "color.palette:\n    Y #ffcc33\n";
+    write_source(&temp.0, "b.yaff", &format!("{palette}u+1f600@7x7:\n{}", "    YYYYYYY\n".repeat(7)));
+    assert_eq!(messages(), [""; 0]);
+}
+
+/// The shapes of the test drawings through the CLI: COLR and SVG show what the rasteriser drew.
+#[test]
+fn a_font_built_from_shapes_shows_the_rasterised_pictures() {
+    let temp = Temp::new("shapes");
+    copy_project(&temp.0);
+    write_source(&temp.0, "fixtures.yaff", include_str!("../testdata/emoji/fixtures.yaff"));
+    let out = Temp::new("shapes-out");
+    let result = run(&["build", temp.0.to_str().unwrap(), "--out", out.0.to_str().unwrap()]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let (emoji, _) = bitkodi::emoji::load(&temp.0, "");
+    assert!(emoji.sizes[&7].len() >= 6);
+    let library = freetype::Library::init().unwrap();
+    let mut compared = 0;
+    for (variant, side, cell, size) in [("8", 7, 8, 7), ("8x2", 14, 16, 7), ("16", 14, 16, 14)] {
+        let file = std::fs::read(out.0.join(format!("Bitkodi-{variant}.ttf"))).unwrap();
+        let face = library.new_memory_face(file.clone(), 0).unwrap();
+        face.set_pixel_sizes(0, cell).unwrap();
+        let shaper = Shaper::new(file);
+        for (sequence, picture) in &emoji.sizes[&size] {
+            let mut text: String = sequence.iter().map(|&c| char::from_u32(c).unwrap()).collect();
+            // U+2764 is text until U+FE0F asks
+            if sequence == &[0x2764] {
+                text.push('\u{FE0F}');
+            }
+            let glyph = shaper.glyph(&text);
+            let factor = side / size;
+            let want: Image = (0..side).map(|y| (0..side).map(|x| picture.get(x / factor, y / factor)).collect()).collect();
+            assert_eq!(freetype_image(&face, glyph, side), want, "COLR of {text} in {variant}");
+            assert_eq!(svg_image(&shaper.svg(glyph), side, 1024 / cell as i32), want, "SVG of {text} in {variant}");
+            compared += 1;
+        }
+    }
+    println!("{compared} glyphs: COLR and SVG equal the rasterised pictures");
 }
 
 #[test]
@@ -371,9 +497,9 @@ fn check_tells_what_is_not_drawn_and_passes() {
     assert!(checked.result.is_some());
     let all: Vec<String> = checked.diags.iter().map(ToString::to_string).collect();
     let all = all.join("\n");
-    assert!(all.contains("14x14/1f680.png:1: warning: no 7x7 picture"), "{all}");
-    for size in ["7x7", "14x14"] {
-        let keycap = format!("{size}/31-fe0f-20e3.png:1: warning: skipped: no picture or text glyph of its own for U+0031, U+20E3;");
+    assert!(all.contains("emoji/1f680.14.yaff:7: warning: no 7x7 picture"), "{all}");
+    for size in [7, 14] {
+        let keycap = format!("emoji/31-fe0f-20e3.{size}.yaff:7: warning: skipped: no picture or text glyph of its own for U+0031, U+20E3;");
         assert!(all.contains(&keycap), "{all}");
     }
     let flags: Vec<&str> = all.lines().filter(|l| l.contains("flags take")).collect();
@@ -395,7 +521,11 @@ fn added(file: Vec<u8>, plain: &[u8]) -> BTreeMap<u32, bool> {
         .collect()
 }
 
-/// (sequence file, how it is typed, the parts it waits for)
+fn parse(name: &str) -> Vec<u32> {
+    bitkodi::emoji::parse_label(&label(name)).unwrap().0
+}
+
+/// (sequence, how it is typed, the parts it waits for)
 const WAITING: [(&str, &str, &[&str]); 4] = [
     ("1f468-200d-1f469-200d-1f467", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", &["1f468", "1f469", "1f467"]),
     ("1f44d-1f3fd", "\u{1F44D}\u{1F3FD}", &["1f44d", "1f3fd"]),
@@ -418,7 +548,7 @@ fn a_sequence_waits_for_its_parts_and_only_flag_letters_are_boxes() {
             let pictures = names
                 .iter()
                 .map(|n| {
-                    let (sequence, mut picture) = solid(bitkodi::emoji::parse_name(n).unwrap());
+                    let (sequence, mut picture) = solid(parse(n));
                     picture.size = font.variant.draw.0;
                     picture.pixels = vec![Some([1, 2, 3]); picture.size * picture.size];
                     (sequence, picture)
@@ -437,7 +567,7 @@ fn a_sequence_waits_for_its_parts_and_only_flag_letters_are_boxes() {
                 let mut short = all.clone();
                 short.remove(i);
                 let map = added(write(&short), &plain);
-                let part = bitkodi::emoji::parse_name(part_name).unwrap()[0];
+                let part = parse(part_name)[0];
                 assert!(!map.contains_key(&part) && map.values().all(|&boxed| !boxed), "{name} without {part_name}");
             }
         }
@@ -453,23 +583,22 @@ fn a_sequence_waits_for_its_parts_and_only_flag_letters_are_boxes() {
     let temp = Temp::new("sizes");
     copy_project(&temp.0);
     for size in [14, 7] {
-        let folder = temp.0.join(format!("emoji/{size}x{size}"));
-        std::fs::create_dir_all(&folder).unwrap();
         for name in ["1f44d-1f3fd", "1f44d", "1f3fd"] {
             if (size, name) != (7, "1f3fd") {
-                write_png(&folder.join(format!("{name}.png")), &picture(size, 0));
+                write_picture(&temp.0, name, &picture(size, 0));
             }
         }
     }
     let checked = check_dir(&temp.0, &Default::default());
     let skipped: Vec<String> = checked.diags.iter().map(ToString::to_string).filter(|d| d.contains("skipped")).collect();
     assert_eq!(skipped.len(), 1, "{skipped:?}");
-    assert!(skipped[0].contains("7x7/1f44d-1f3fd.png") && skipped[0].contains("U+1F3FD"), "{skipped:?}");
+    assert!(skipped[0].contains("emoji/1f44d-1f3fd.7.yaff") && skipped[0].contains("U+1F3FD"), "{skipped:?}");
 }
 
 fn solid(sequence: Vec<u32>) -> (Vec<u32>, Picture) {
     let picture = Picture {
         file: String::new(),
+        line: 1,
         size: 14,
         pixels: vec![Some([1, 2, 3]); 196],
     };
@@ -543,150 +672,11 @@ fn a_sequence_waits_for_the_text_character_it_is_built_on() {
     assert_eq!(shaper.svg(shaper.glyph("1")), "");
 }
 
-fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    let body = [kind.as_slice(), data].concat();
-    let mut crc = flate2::Crc::new();
-    crc.update(&body);
-    [&(data.len() as u32).to_be_bytes()[..], &body, &crc.sum().to_be_bytes()].concat()
-}
-
-fn zlib(data: &[u8]) -> Vec<u8> {
-    let mut out = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    std::io::Write::write_all(&mut out, data).unwrap();
-    out.finish().unwrap()
-}
-
-/// The filtered rows of a 7x7 palette image, `index(x, y)` packed at `depth` bits.
-fn rows(depth: usize, interlaced: bool, index: &dyn Fn(usize, usize) -> u8) -> Vec<u8> {
-    let passes: &[(usize, usize, usize, usize)] = match interlaced {
-        true => &[(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)],
-        false => &[(0, 0, 1, 1)],
-    };
-    let mut out = Vec::new();
-    for &(x0, y0, dx, dy) in passes {
-        for y in (y0..7).step_by(dy) {
-            let xs: Vec<usize> = (x0..7).step_by(dx).collect();
-            if xs.is_empty() {
-                continue;
-            }
-            let mut row = vec![0u8; (xs.len() * depth).div_ceil(8)];
-            for (i, &x) in xs.iter().enumerate() {
-                row[i * depth / 8] |= index(x, y) << (8 - depth - i * depth % 8);
-            }
-            out.push(0);
-            out.extend(row);
-        }
-    }
-    out
-}
-
-/// A 7x7 palette PNG of the given chunks between the header and the end.
-fn palette_png(depth: usize, interlaced: bool, chunks: &[Vec<u8>]) -> Vec<u8> {
-    let header = [0, 0, 0, 7, 0, 0, 0, 7, depth as u8, 3, 0, 0, u8::from(interlaced)];
-    [b"\x89PNG\r\n\x1a\n".to_vec(), chunk(b"IHDR", &header), chunks.concat(), chunk(b"IEND", &[])].concat()
-}
-
-fn load_one(file: &[u8]) -> (Option<Picture>, String) {
-    let temp = Temp::new("png");
-    std::fs::create_dir_all(temp.0.join("emoji/7x7")).unwrap();
-    std::fs::write(temp.0.join("emoji/7x7/1f600.png"), file).unwrap();
-    let (mut emoji, diags) = bitkodi::emoji::load(&temp.0, "");
-    let errors: Vec<String> = diags.iter().filter(|d| !d.warning).map(ToString::to_string).collect();
-    let picture = emoji.sizes.remove(&7).and_then(|mut p| p.remove(&vec![0x1F600]));
-    (picture, errors.join("\n"))
-}
-
-const RED: [u8; 3] = [200, 10, 20];
-const BLUE: [u8; 3] = [10, 20, 200];
-
-#[test]
-fn palette_pictures_are_read_and_an_index_outside_the_palette_is_refused() {
-    for depth in [1, 2, 4, 8] {
-        for interlaced in [false, true] {
-            for transparent in [false, true] {
-                let at = format!("{depth} bits, interlaced {interlaced}, tRNS {transparent}");
-                let png = |index: &dyn Fn(usize, usize) -> u8, entries: &[[u8; 3]]| {
-                    let mut chunks = vec![chunk(b"PLTE", &entries.concat())];
-                    chunks.extend(transparent.then(|| chunk(b"tRNS", &[0])));
-                    chunks.push(chunk(b"IDAT", &zlib(&rows(depth, interlaced, index))));
-                    load_one(&palette_png(depth, interlaced, &chunks))
-                };
-                let checker = |x: usize, y: usize| ((x * 3 + y) % 2) as u8;
-                let (picture, errors) = png(&checker, &[RED, BLUE]);
-                assert_eq!(errors, "", "{at}");
-                let want: Vec<Option<[u8; 3]>> = (0..49)
-                    .map(|i| match checker(i % 7, i / 7) {
-                        0 => (!transparent).then_some(RED),
-                        _ => Some(BLUE),
-                    })
-                    .collect();
-                assert_eq!(picture.unwrap().pixels, want, "{at}");
-
-                // one entry: the second colour is outside
-                let (picture, errors) = png(&|x, y| u8::from((x, y) == (5, 3)), &[RED]);
-                assert!(picture.is_none(), "{at}");
-                assert!(
-                    errors.contains("emoji/7x7/1f600.png:1: error: pixel (5, 3) has colour 1, the palette has 1"),
-                    "{at}: {errors}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn damage_the_decoder_would_read_past_is_refused() {
-    let index = |x: usize, y: usize| u8::from(x > y);
-    let data = rows(8, false, &index);
-    let plte = chunk(b"PLTE", &[RED, BLUE].concat());
-    let trns = chunk(b"tRNS", &[0]);
-    let idat = chunk(b"IDAT", &zlib(&data));
-    let broken = |mut c: Vec<u8>| {
-        *c.last_mut().unwrap() ^= 1;
-        c
-    };
-    let refused = |chunks: &[Vec<u8>], why: &str| {
-        let (_, errors) = load_one(&palette_png(8, false, chunks));
-        assert!(
-            errors.starts_with("emoji/7x7/1f600.png:1: error: not a readable PNG") && errors.contains(why),
-            "{why}: {errors:?}"
-        );
-    };
-    assert_eq!(load_one(&palette_png(8, false, &[plte.clone(), trns.clone(), idat.clone()])).1, "");
-
-    refused(std::slice::from_ref(&idat), "");
-    refused(&[chunk(b"PLTE", &[1, 2, 3, 4]), idat.clone()], "PLTE chunk is malformed");
-    refused(&[plte.clone(), broken(trns.clone()), idat.clone()], "checksum of its tRNS");
-    refused(&[trns.clone(), plte.clone(), idat.clone()], "tRNS chunk is malformed or misplaced");
-    refused(&[plte.clone(), idat.clone(), trns.clone()], "tRNS chunk is malformed or misplaced");
-    refused(&[plte.clone(), trns.clone(), trns.clone(), idat.clone()], "tRNS chunk is malformed or misplaced");
-    refused(&[plte.clone(), chunk(b"tRNS", &[0, 0, 0]), idat.clone()], "tRNS chunk is malformed or misplaced");
-    refused(&[broken(plte.clone()), idat.clone()], "");
-    refused(&[plte.clone(), broken(idat.clone())], "checksum of its IDAT");
-
-    let stream = zlib(&data);
-    let mut wrong_sum = stream.clone();
-    *wrong_sum.last_mut().unwrap() ^= 1;
-    for (name, stream) in [
-        ("wrong Adler-32", wrong_sum),
-        ("no Adler-32", stream[..stream.len() - 4].to_vec()),
-        ("too few rows", zlib(&data[..data.len() - 8])),
-        ("too many rows", zlib(&[data.clone(), data[..8].to_vec()].concat())),
-        ("bytes after the stream", [stream.clone(), vec![0; 3]].concat()),
-    ] {
-        let (_, errors) = load_one(&palette_png(8, false, &[plte.clone(), chunk(b"IDAT", &stream)]));
-        assert!(errors.contains("emoji/7x7/1f600.png:1: error: not a readable PNG"), "{name}: {errors:?}");
-    }
-    let whole = palette_png(8, false, &[plte, idat]);
-    let (_, errors) = load_one(&whole[..whole.len() - 12]);
-    assert!(errors.contains("ends before IEND"), "{errors:?}");
-}
-
 #[test]
 fn noncharacters_are_not_emoji_names() {
     for name in ["ffff", "fffe", "fdd0", "1fffe", "10ffff", "1f600-200d-ffff"] {
-        let error = bitkodi::emoji::parse_name(name).unwrap_err();
+        let error = bitkodi::emoji::parse_label(&label(name)).unwrap_err();
         assert!(error.contains("noncharacter"), "{name}: {error}");
     }
-    assert!(bitkodi::emoji::parse_name("fffd").is_ok());
+    assert!(bitkodi::emoji::parse_label("u+fffd").is_ok());
 }

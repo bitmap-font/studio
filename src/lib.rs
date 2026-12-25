@@ -5,6 +5,7 @@ pub mod emoji;
 pub mod engine;
 pub mod overrides;
 pub mod project;
+pub mod raster;
 pub mod review;
 pub mod source;
 pub mod ticks;
