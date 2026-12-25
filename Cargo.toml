@@ -12,6 +12,8 @@ notify = "8"
 serde_json = "1"
 # 이모지 원본 PNG를 읽는다
 png = "0.18"
+# PNG의 압축 데이터와 CRC를 디코더보다 엄격하게 확인한다
+flate2 = "1"
 
 [dev-dependencies]
 # TTF를 외부 구현으로 다시 그려 엔진 비트맵과 대조한다(테스트 전용)

@@ -542,3 +542,151 @@ fn a_sequence_waits_for_the_text_character_it_is_built_on() {
     assert!(!shaper.svg(keycap).is_empty());
     assert_eq!(shaper.svg(shaper.glyph("1")), "");
 }
+
+fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let body = [kind.as_slice(), data].concat();
+    let mut crc = flate2::Crc::new();
+    crc.update(&body);
+    [&(data.len() as u32).to_be_bytes()[..], &body, &crc.sum().to_be_bytes()].concat()
+}
+
+fn zlib(data: &[u8]) -> Vec<u8> {
+    let mut out = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut out, data).unwrap();
+    out.finish().unwrap()
+}
+
+/// The filtered rows of a 7x7 palette image, `index(x, y)` packed at `depth` bits.
+fn rows(depth: usize, interlaced: bool, index: &dyn Fn(usize, usize) -> u8) -> Vec<u8> {
+    let passes: &[(usize, usize, usize, usize)] = match interlaced {
+        true => &[(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)],
+        false => &[(0, 0, 1, 1)],
+    };
+    let mut out = Vec::new();
+    for &(x0, y0, dx, dy) in passes {
+        for y in (y0..7).step_by(dy) {
+            let xs: Vec<usize> = (x0..7).step_by(dx).collect();
+            if xs.is_empty() {
+                continue;
+            }
+            let mut row = vec![0u8; (xs.len() * depth).div_ceil(8)];
+            for (i, &x) in xs.iter().enumerate() {
+                row[i * depth / 8] |= index(x, y) << (8 - depth - i * depth % 8);
+            }
+            out.push(0);
+            out.extend(row);
+        }
+    }
+    out
+}
+
+/// A 7x7 palette PNG of the given chunks between the header and the end.
+fn palette_png(depth: usize, interlaced: bool, chunks: &[Vec<u8>]) -> Vec<u8> {
+    let header = [0, 0, 0, 7, 0, 0, 0, 7, depth as u8, 3, 0, 0, u8::from(interlaced)];
+    [b"\x89PNG\r\n\x1a\n".to_vec(), chunk(b"IHDR", &header), chunks.concat(), chunk(b"IEND", &[])].concat()
+}
+
+fn load_one(file: &[u8]) -> (Option<Picture>, String) {
+    let temp = Temp::new("png");
+    std::fs::create_dir_all(temp.0.join("emoji/7x7")).unwrap();
+    std::fs::write(temp.0.join("emoji/7x7/1f600.png"), file).unwrap();
+    let (mut emoji, diags) = bitkodi::emoji::load(&temp.0, "");
+    let errors: Vec<String> = diags.iter().filter(|d| !d.warning).map(ToString::to_string).collect();
+    let picture = emoji.sizes.remove(&7).and_then(|mut p| p.remove(&vec![0x1F600]));
+    (picture, errors.join("\n"))
+}
+
+const RED: [u8; 3] = [200, 10, 20];
+const BLUE: [u8; 3] = [10, 20, 200];
+
+#[test]
+fn palette_pictures_are_read_and_an_index_outside_the_palette_is_refused() {
+    for depth in [1, 2, 4, 8] {
+        for interlaced in [false, true] {
+            for transparent in [false, true] {
+                let at = format!("{depth} bits, interlaced {interlaced}, tRNS {transparent}");
+                let png = |index: &dyn Fn(usize, usize) -> u8, entries: &[[u8; 3]]| {
+                    let mut chunks = vec![chunk(b"PLTE", &entries.concat())];
+                    chunks.extend(transparent.then(|| chunk(b"tRNS", &[0])));
+                    chunks.push(chunk(b"IDAT", &zlib(&rows(depth, interlaced, index))));
+                    load_one(&palette_png(depth, interlaced, &chunks))
+                };
+                let checker = |x: usize, y: usize| ((x * 3 + y) % 2) as u8;
+                let (picture, errors) = png(&checker, &[RED, BLUE]);
+                assert_eq!(errors, "", "{at}");
+                let want: Vec<Option<[u8; 3]>> = (0..49)
+                    .map(|i| match checker(i % 7, i / 7) {
+                        0 => (!transparent).then_some(RED),
+                        _ => Some(BLUE),
+                    })
+                    .collect();
+                assert_eq!(picture.unwrap().pixels, want, "{at}");
+
+                // one entry: the second colour is outside
+                let (picture, errors) = png(&|x, y| u8::from((x, y) == (5, 3)), &[RED]);
+                assert!(picture.is_none(), "{at}");
+                assert!(
+                    errors.contains("emoji/7x7/1f600.png:1: error: pixel (5, 3) has colour 1, the palette has 1"),
+                    "{at}: {errors}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn damage_the_decoder_would_read_past_is_refused() {
+    let index = |x: usize, y: usize| u8::from(x > y);
+    let data = rows(8, false, &index);
+    let plte = chunk(b"PLTE", &[RED, BLUE].concat());
+    let trns = chunk(b"tRNS", &[0]);
+    let idat = chunk(b"IDAT", &zlib(&data));
+    let broken = |mut c: Vec<u8>| {
+        *c.last_mut().unwrap() ^= 1;
+        c
+    };
+    let refused = |chunks: &[Vec<u8>], why: &str| {
+        let (_, errors) = load_one(&palette_png(8, false, chunks));
+        assert!(
+            errors.starts_with("emoji/7x7/1f600.png:1: error: not a readable PNG") && errors.contains(why),
+            "{why}: {errors:?}"
+        );
+    };
+    assert_eq!(load_one(&palette_png(8, false, &[plte.clone(), trns.clone(), idat.clone()])).1, "");
+
+    refused(std::slice::from_ref(&idat), "");
+    refused(&[chunk(b"PLTE", &[1, 2, 3, 4]), idat.clone()], "PLTE chunk is malformed");
+    refused(&[plte.clone(), broken(trns.clone()), idat.clone()], "checksum of its tRNS");
+    refused(&[trns.clone(), plte.clone(), idat.clone()], "tRNS chunk is malformed or misplaced");
+    refused(&[plte.clone(), idat.clone(), trns.clone()], "tRNS chunk is malformed or misplaced");
+    refused(&[plte.clone(), trns.clone(), trns.clone(), idat.clone()], "tRNS chunk is malformed or misplaced");
+    refused(&[plte.clone(), chunk(b"tRNS", &[0, 0, 0]), idat.clone()], "tRNS chunk is malformed or misplaced");
+    refused(&[broken(plte.clone()), idat.clone()], "");
+    refused(&[plte.clone(), broken(idat.clone())], "checksum of its IDAT");
+
+    let stream = zlib(&data);
+    let mut wrong_sum = stream.clone();
+    *wrong_sum.last_mut().unwrap() ^= 1;
+    for (name, stream) in [
+        ("wrong Adler-32", wrong_sum),
+        ("no Adler-32", stream[..stream.len() - 4].to_vec()),
+        ("too few rows", zlib(&data[..data.len() - 8])),
+        ("too many rows", zlib(&[data.clone(), data[..8].to_vec()].concat())),
+        ("bytes after the stream", [stream.clone(), vec![0; 3]].concat()),
+    ] {
+        let (_, errors) = load_one(&palette_png(8, false, &[plte.clone(), chunk(b"IDAT", &stream)]));
+        assert!(errors.contains("emoji/7x7/1f600.png:1: error: not a readable PNG"), "{name}: {errors:?}");
+    }
+    let whole = palette_png(8, false, &[plte, idat]);
+    let (_, errors) = load_one(&whole[..whole.len() - 12]);
+    assert!(errors.contains("ends before IEND"), "{errors:?}");
+}
+
+#[test]
+fn noncharacters_are_not_emoji_names() {
+    for name in ["ffff", "fffe", "fdd0", "1fffe", "10ffff", "1f600-200d-ffff"] {
+        let error = bitkodi::emoji::parse_name(name).unwrap_err();
+        assert!(error.contains("noncharacter"), "{name}: {error}");
+    }
+    assert!(bitkodi::emoji::parse_name("fffd").is_ok());
+}

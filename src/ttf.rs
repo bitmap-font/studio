@@ -165,7 +165,7 @@ fn notdef(draw: (usize, usize)) -> Bitmap {
 }
 
 /// cmap format 4: runs of BMP characters whose glyphs follow each other, then the terminator.
-fn format4(map: &BTreeMap<u32, u16>) -> Vec<u8> {
+fn format4(map: &BTreeMap<u32, u16>) -> Result<Vec<u8>, String> {
     // (first code, last code, delta from code to glyph)
     let mut segments: Vec<(u32, u32, i32)> = Vec::new();
     for (&code, &glyph) in map.range(..0xFFFF) {
@@ -176,16 +176,21 @@ fn format4(map: &BTreeMap<u32, u16>) -> Vec<u8> {
         }
     }
     segments.push((0xFFFF, 0xFFFF, 1));
+    // 16 bytes and 8 a segment, counted in 16 bits
+    let length = 16 + 8 * segments.len();
+    if length > 0xFFFF {
+        return Err(format!("the characters of the BMP make {} runs, more than cmap format 4 can hold", segments.len()));
+    }
     let n = segments.len() as i32;
     let search = 2 << n.ilog2();
     let mut out = Vec::new();
-    words(&mut out, &[4, 16 + 8 * n, 0, 2 * n, search, n.ilog2() as i32, 2 * n - search]);
+    words(&mut out, &[4, length as i32, 0, 2 * n, search, n.ilog2() as i32, 2 * n - search]);
     words(&mut out, &segments.iter().map(|s| s.1 as i32).collect::<Vec<_>>());
     u16be(&mut out, 0);
     words(&mut out, &segments.iter().map(|s| s.0 as i32).collect::<Vec<_>>());
     words(&mut out, &segments.iter().map(|s| s.2).collect::<Vec<_>>());
     out.resize(out.len() + 2 * segments.len(), 0); // no glyph id array
-    out
+    Ok(out)
 }
 
 /// cmap format 12: every character, those beyond the BMP included.
@@ -211,9 +216,9 @@ fn format12(map: &BTreeMap<u32, u16>) -> Vec<u8> {
 }
 
 /// The encoding records, sorted by platform and encoding, then the subtables they point to.
-fn cmap(map: &BTreeMap<u32, u16>, variations: Vec<u8>) -> Vec<u8> {
+fn cmap(map: &BTreeMap<u32, u16>, variations: Vec<u8>) -> Result<Vec<u8>, String> {
     // (platform and encoding records, subtable): format 4 serves both platforms
-    let mut subtables = vec![(vec![(0, 3), (3, 1)], format4(map))];
+    let mut subtables = vec![(vec![(0, 3), (3, 1)], format4(map)?)];
     if !variations.is_empty() {
         subtables.push((vec![(0, 5)], variations));
     }
@@ -234,7 +239,7 @@ fn cmap(map: &BTreeMap<u32, u16>, variations: Vec<u8>) -> Vec<u8> {
         u32be(&mut out, offset as u32);
     }
     out.extend(subtables.into_iter().flat_map(|s| s.1));
-    out
+    Ok(out)
 }
 
 /// Serialises one variant. `emoji` are pictures the size of its drawing area. `timestamp` is in
@@ -345,7 +350,7 @@ pub fn write(font: &Font, emoji: &BTreeMap<Sequence, Picture>, family: &str, tim
 
     let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
         (b"OS/2", os2),
-        (b"cmap", cmap(&map, color.variations)),
+        (b"cmap", cmap(&map, color.variations)?),
         (b"glyf", glyf),
         (b"head", head),
         (b"hhea", hhea),
@@ -380,4 +385,22 @@ pub fn write(font: &Font, emoji: &BTreeMap<Sequence, Picture>, family: &str, tim
     let adjustment = 0xB1B0_AFBAu32.wrapping_sub(checksum(&file));
     file[head_at + 8..head_at + 12].copy_from_slice(&adjustment.to_be_bytes());
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Characters two apart, so that each is a segment of its own, before the terminator.
+    fn scattered(count: u32) -> BTreeMap<u32, u16> {
+        (0..count).map(|i| (2 * i, 1)).collect()
+    }
+
+    #[test]
+    fn format4_past_its_16_bit_length_is_an_error() {
+        let most = format4(&scattered(8188)).unwrap();
+        assert_eq!(usize::from(u16::from_be_bytes([most[2], most[3]])), most.len());
+        let error = format4(&scattered(8189)).unwrap_err();
+        assert!(error.contains("8190 runs"), "{error}");
+    }
 }

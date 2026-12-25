@@ -373,7 +373,11 @@ fn gsub(ligatures: &BTreeMap<u16, LigatureSet>) -> Result<Vec<u8>, String> {
     words(&mut out, &[1, 4]);
     let n = subtables.len();
     words(&mut out, &[7, 0, n as i32]);
+    // the lookup header, its offsets and the extension records lie within 16-bit offsets
     let extensions = 6 + 2 * n;
+    if extensions + 8 * n > 0xFFFF {
+        return Err(format!("{n} ligature subtables are more than a lookup can point to"));
+    }
     for i in 0..n {
         u16be(&mut out, (extensions + 8 * i) as u16);
     }

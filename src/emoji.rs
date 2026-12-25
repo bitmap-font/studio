@@ -248,6 +248,9 @@ pub fn parse_name(stem: &str) -> Result<Sequence, String> {
             .map(u32::from)
             .ok_or_else(|| format!("`{part}` is not a code point in hex; name the file like `1f600.png` or `1f1f0-1f1f7.png`"))?;
         let keycap = matches!(c, 0x23 | 0x2A | 0x30..=0x39);
+        if (0xFDD0..=0xFDEF).contains(&c) || c & 0xFFFE == 0xFFFE {
+            return Err(format!("U+{c:04X} is a noncharacter: no text can hold it"));
+        }
         if c == VS15 {
             return Err("U+FE0E asks for text, not a picture".into());
         }
@@ -274,11 +277,121 @@ pub fn parse_name(stem: &str) -> Result<Sequence, String> {
     Ok(sequence)
 }
 
+fn unreadable(e: impl std::fmt::Display) -> String {
+    format!("not a readable PNG: {e}")
+}
+
+/// Columns and rows of the image each Adam7 pass starts at and steps by.
+const ADAM7: [(usize, usize, usize, usize); 7] = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+
+/// Damage the decoder reads past, giving other pixels than the file was saved with: it blackens an
+/// index outside the palette (checked in `check_indices`), drops a `tRNS` it cannot use, does not
+/// verify checksums and stops at the last pixel whatever the zlib stream does next. It also panics on
+/// a palette that is not made of triples. The header has passed the decoder already.
+fn check_chunks(file: &[u8]) -> Result<(), String> {
+    let number = |b: &[u8]| b.iter().fold(0usize, |n, &v| n << 8 | usize::from(v));
+    let (mut header, mut palette, mut transparency, mut data) = (None, None, false, Vec::new());
+    let (mut rest, mut previous) = (file.get(8..).unwrap_or_default(), *b"    ");
+    loop {
+        let length = rest.get(..4).map(number).ok_or_else(|| unreadable("it ends before IEND"))?;
+        let chunk = rest.get(4..length + 12).ok_or_else(|| unreadable("it ends inside a chunk"))?;
+        let (body, sum) = chunk.split_at(length + 4);
+        let (kind, body_data) = body.split_at(4);
+        let kind: [u8; 4] = kind.try_into().expect("four bytes");
+        let name = String::from_utf8_lossy(&kind).into_owned();
+        // lower case first: a chunk a reader may skip; of those only tRNS changes pixels
+        let matters = kind[0].is_ascii_uppercase() || &kind == b"tRNS";
+        let mut crc = flate2::Crc::new();
+        crc.update(body);
+        if matters && crc.sum() as usize != number(sum) {
+            return Err(unreadable(format!("the checksum of its {name} chunk is wrong")));
+        }
+        match &kind {
+            b"IHDR" => header = Some(body_data),
+            b"PLTE" => {
+                if length == 0 || length > 768 || length % 3 != 0 || palette.is_some() || transparency || !data.is_empty() {
+                    return Err(unreadable("its PLTE chunk is malformed or misplaced"));
+                }
+                palette = Some(length / 3);
+            }
+            b"tRNS" => {
+                let header: &[u8] = header.ok_or_else(|| unreadable("tRNS before IHDR"))?;
+                let below = |sample: &[u8]| number(sample) < 1 << header[8];
+                let fits = match header[9] {
+                    0 => length == 2 && below(body_data),
+                    2 => length == 6 && body_data.chunks(2).all(below),
+                    3 => palette.is_some_and(|entries| (1..=entries).contains(&length)),
+                    _ => false,
+                };
+                if !fits || transparency || !data.is_empty() {
+                    return Err(unreadable("its tRNS chunk is malformed or misplaced"));
+                }
+                transparency = true;
+            }
+            b"IDAT" => {
+                if !data.is_empty() && &previous != b"IDAT" {
+                    return Err(unreadable("its IDAT chunks are apart"));
+                }
+                data.extend_from_slice(body_data);
+            }
+            b"IEND" => break,
+            _ if matters => return Err(unreadable(format!("unknown critical chunk {name}"))),
+            _ => {}
+        }
+        previous = kind;
+        rest = &rest[length + 12..];
+    }
+
+    let header = header.ok_or_else(|| unreadable("no IHDR chunk"))?;
+    let (width, height) = (number(&header[..4]), number(&header[4..8]));
+    let channels = match header[9] {
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => 1,
+    };
+    // each row is a filter byte and its samples
+    let rows = |w: usize, h: usize| if w == 0 { 0 } else { h * (1 + (w * channels * usize::from(header[8])).div_ceil(8)) };
+    let expected = match header[12] {
+        0 => rows(width, height),
+        _ => ADAM7.iter().map(|&(x, y, dx, dy)| rows((width + dx - 1 - x) / dx, (height + dy - 1 - y) / dy)).sum(),
+    };
+    let mut inflate = flate2::Decompress::new(true);
+    let mut pixels = Vec::with_capacity(expected + 1);
+    let status = inflate.decompress_vec(&data, &mut pixels, flate2::FlushDecompress::Finish).map_err(unreadable)?;
+    if status != flate2::Status::StreamEnd || pixels.len() != expected || inflate.total_in() != data.len() as u64 {
+        return Err(unreadable("its compressed data is cut off or does not match its size"));
+    }
+    Ok(())
+}
+
+/// Every pixel of a palette image has to name an entry of the palette.
+fn check_indices(file: &[u8]) -> Result<(), String> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(file)).read_info().map_err(unreadable)?;
+    let info = reader.info();
+    if info.color_type != png::ColorType::Indexed {
+        return Ok(());
+    }
+    let (width, depth) = (info.width as usize, info.bit_depth as usize);
+    let entries = info.palette.as_ref().ok_or_else(|| unreadable("a palette image without a PLTE chunk"))?.len() / 3;
+    let mut packed = vec![0; reader.output_buffer_size().ok_or("image is too large")?];
+    reader.next_frame(&mut packed).map_err(unreadable)?;
+    for (y, row) in packed.chunks((width * depth).div_ceil(8)).enumerate() {
+        for x in 0..width {
+            let index = usize::from(row[x * depth / 8]) >> (8 - depth - x * depth % 8) & ((1 << depth) - 1);
+            if index >= entries {
+                return Err(format!("pixel ({x}, {y}) has colour {index}, the palette has {entries}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decode(path: &Path, size: usize) -> Result<Vec<Option<[u8; 3]>>, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let file = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(file.as_slice()));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info().map_err(|e| format!("not a readable PNG: {e}"))?;
+    let mut reader = decoder.read_info().map_err(unreadable)?;
     let info = reader.info();
     if (info.width as usize, info.height as usize) != (size, size) {
         return Err(format!("is {}x{}, the {size}x{size} folder takes {size}x{size}", info.width, info.height));
@@ -286,9 +399,11 @@ fn decode(path: &Path, size: usize) -> Result<Vec<Option<[u8; 3]>>, String> {
     if info.bit_depth == png::BitDepth::Sixteen {
         return Err("has 16 bits per channel; save it with 8".into());
     }
+    check_chunks(&file)?;
+    check_indices(&file)?;
     let channels = reader.output_color_type().0.samples();
     let mut data = vec![0; reader.output_buffer_size().ok_or("image is too large")?];
-    reader.next_frame(&mut data).map_err(|e| format!("not a readable PNG: {e}"))?;
+    reader.next_frame(&mut data).map_err(unreadable)?;
     let pixels = data[..size * size * channels]
         .chunks(channels)
         .enumerate()
