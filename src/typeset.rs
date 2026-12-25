@@ -741,13 +741,16 @@ fn side_strokes_show(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Fram
     ONSETS.iter().all(|&onset| {
         let project = pieces.project;
         // a part without room has no strokes to judge, and has paid for itself in the frame's cost
-        compose(pieces, onset, stages, frame).map_or(true, |c| {
-            c.parts
-                .iter()
-                .filter(|(_, p)| p.form == Form::Vowel)
-                .all(|(r, p)| ticks::shortest(project, p.jamo, *r, &c.bitmap).is_none_or(|n| n >= ticks::LEAST))
-        })
+        compose(pieces, onset, stages, frame).map_or(true, |c| shows_side_strokes(project, &c))
     })
+}
+
+fn shows_side_strokes(project: &Project, syllable: &Composed) -> bool {
+    syllable
+        .parts
+        .iter()
+        .filter(|(_, p)| p.form == Form::Vowel)
+        .all(|(r, p)| ticks::shortest(project, p.jamo, *r, &syllable.bitmap).is_none_or(|n| n >= ticks::LEAST))
 }
 
 /// The syllables of all 19 onsets in one frame, `None` if a part has no room.
@@ -808,7 +811,7 @@ struct Standing {
 
 impl Standing {
     /// `neighbors` holds, onset by onset, the syllables that differ in the vowel or the coda only.
-    fn of(project: &Project, syllables: &[Composed], neighbors: &[Vec<Bitmap>]) -> Self {
+    fn of(project: &Project, syllables: &[Composed], neighbors: &[Vec<&Bitmap>]) -> Self {
         let between: Vec<u32> = (syllables.iter().enumerate())
             .flat_map(|(i, a)| syllables[..i].iter().map(move |b| apart(&a.bitmap, &b.bitmap)))
             .collect();
@@ -824,57 +827,55 @@ impl Standing {
                 .sum(),
         }
     }
-
-    /// No syllable that could be read, or showed its insides, stops doing so.
-    fn reads_as_well(&self, before: &Standing) -> bool {
-        let kept = |now: &[bool], then: &[bool]| now.iter().zip(then).all(|(&now, &then)| then || !now);
-        kept(&self.unreadable, &before.unreadable) && kept(&self.closed, &before.closed)
-    }
-
-    /// No syllable has more strokes drawn thinner than the pen.
-    fn draws_as_thick(&self, before: &Standing) -> bool {
-        self.thinned.iter().zip(&before.thinned).all(|(now, then)| now <= then)
-    }
-
-    /// No two parts of a syllable meet along more edges than they did, none where they did not.
-    fn keeps_parts_apart(&self, before: &Standing) -> bool {
-        self.contacts
-            .iter()
-            .zip(&before.contacts)
-            .all(|(now, then)| now.iter().zip(then).all(|(now, then)| now <= then))
-    }
-
-    /// No more onsets look alike, and none closer than the closest did, up to `NEAR`.
-    fn tells_apart_as_well(&self, before: &Standing) -> bool {
-        self.alike <= before.alike && self.nearest >= before.nearest.min(NEAR)
-    }
 }
 
 /// Whether a frame may replace the one `before` stands for, whose side strokes do not all show:
 /// they show in it, it draws every syllable, hides no stroke, fills no part of several strokes and
-/// repeats no picture, neither among its own nor of the `others`, and it makes no onset read worse,
-/// lets no parts meet more and adds no look-alike among the `neighbors` (see [`Standing`]).
-fn may_replace(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame, others: &HashSet<Vec<u32>>, neighbors: &[Vec<Bitmap>], before: &Standing) -> bool {
-    if !side_strokes_show(pieces, stages, frame) {
-        return false;
-    }
+/// repeats no picture, neither among its own nor of the `others`. Against `before`, no syllable
+/// turns unreadable or closed or has more strokes drawn thinner than the pen, no two parts meet
+/// along more edges, no more onsets look alike and none closer than the closest did, up to `NEAR`,
+/// and there are no more look-alikes among the `neighbors`.
+///
+/// Nearly every frame fails, so this stops at the first syllable that does, cheapest checks first;
+/// the counts only grow with each syllable, so stopping there changes no answer.
+fn may_replace(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame, others: &HashSet<&[u32]>, neighbors: &[Vec<&Bitmap>], before: &Standing) -> bool {
     let project = pieces.project;
-    let Some(syllables) = syllables_of(pieces, stages, frame) else { return false };
-    let mut own = HashSet::new();
-    let sound = syllables.iter().all(|c| {
+    let mut syllables: Vec<Composed> = Vec::with_capacity(ONSETS.len());
+    let (mut alike, mut alike_elsewhere) = (0, 0);
+    for (i, onset) in ONSETS.into_iter().enumerate() {
+        let Ok(c) = compose(pieces, onset, stages, frame) else { return false };
+        if (audit::unreadable(&c.parts) && !before.unreadable[i]) || audit::thin_strokes(&c.parts) > before.thinned[i] {
+            return false;
+        }
+        for other in &syllables {
+            let pixels = apart(&c.bitmap, &other.bitmap);
+            if pixels == 0 || pixels < before.nearest.min(NEAR) {
+                return false;
+            }
+            alike += usize::from(pixels <= NEAR);
+        }
+        alike_elsewhere += neighbors[i].iter().filter(|other| apart(&c.bitmap, other) <= NEAR).count();
+        if alike > before.alike || alike_elsewhere > before.alike_elsewhere || others.contains(c.bitmap.rows.as_slice()) {
+            return false;
+        }
         let lost = c.parts.iter().any(|(_, p)| p.replaced.is_none() && p.candidates[0].invisible > 0);
         let solid = c.parts.iter().any(|(r, p)| {
             let halves = project.cluster.get(&p.jamo).map_or(vec![p.jamo], |h| vec![h.0, h.1]);
             let strokes: usize = halves.iter().map(|j| project.jamo[&j.to_string()].shape.strokes.len()).sum();
             strokes > 1 && (r.y..r.y + r.h).all(|y| (r.x..r.x + r.w).all(|x| c.bitmap.get(x, y)))
         });
-        !lost && !solid && !others.contains(&c.bitmap.rows) && own.insert(&c.bitmap.rows)
-    });
-    if !sound {
-        return false;
+        if lost || solid || !shows_side_strokes(project, &c) {
+            return false;
+        }
+        if contacts(project, &c).iter().zip(&before.contacts[i]).any(|(now, then)| now > then) {
+            return false;
+        }
+        if !before.closed[i] && !audit::lost_insides_of(&c.bitmap, &c.parts).is_empty() {
+            return false;
+        }
+        syllables.push(c);
     }
-    let now = Standing::of(project, &syllables, neighbors);
-    now.reads_as_well(before) && now.tells_apart_as_well(before) && now.draws_as_thick(before) && now.keeps_parts_apart(before) && now.alike_elsewhere <= before.alike_elsewhere
+    true
 }
 
 type Chosen = HashMap<VowelCoda, Arc<FrameChoice>>;
@@ -990,17 +991,17 @@ fn show_side_strokes(pieces: &mut Pieces, keys: &[Key], drawn: &mut HashMap<Vowe
         if side_strokes_show(pieces, *stages, chosen[key].frame) {
             continue;
         }
-        let others: HashSet<Vec<u32>> = drawn
+        let others: HashSet<&[u32]> = drawn
             .iter()
             .filter(|(k, _)| *k != key)
-            .flat_map(|(_, row)| row.iter().flatten().map(|b| b.rows.clone()))
+            .flat_map(|(_, row)| row.iter().flatten().map(|b| b.rows.as_slice()))
             .collect();
         let (vowel, coda) = *key;
-        let neighbors: Vec<Vec<Bitmap>> = (0..ONSETS.len())
+        let neighbors: Vec<Vec<&Bitmap>> = (0..ONSETS.len())
             .map(|i| {
                 keys.iter()
                     .filter(|((v, c), ..)| (*v == vowel) != (*c == coda))
-                    .filter_map(|(k, ..)| drawn[k][i].clone())
+                    .filter_map(|(k, ..)| drawn[k][i].as_ref())
                     .collect()
             })
             .collect();
