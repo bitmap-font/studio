@@ -115,5 +115,9 @@ pub fn residual(a: &[u32], b: &[u32]) -> u32 {
         return largest(if a.is_empty() { b } else { a }.to_vec());
     }
     let (some, others) = (fitted(a, b), fitted(b, a));
-    some.iter().flat_map(|a| others.iter().map(move |b| laid_over(a, b))).min().expect("each picture fits itself").1
+    some.iter()
+        .flat_map(|a| others.iter().map(move |b| laid_over(a, b)))
+        .min()
+        .expect("each picture fits itself")
+        .1
 }
