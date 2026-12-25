@@ -37,6 +37,7 @@ type RenderKey = (u64, usize, usize, Pen, Neighbor, bool);
 type PairKey = (u64, u64, (char, char), usize, usize, Pen, Neighbor);
 
 /// Engine results and joined pairs survive reloads, so only what edited sources reach is made again.
+/// Only those of the sources and pens last typeset are kept, see [`Cache::retain`].
 #[derive(Default)]
 pub struct Cache {
     pub weights: Weights,
@@ -57,6 +58,18 @@ fn hash(jamo: &Jamo) -> u64 {
 }
 
 impl Cache {
+    /// Drops what `project` cannot reach: results of strokes or pens it no longer has. Without this
+    /// every save would leave its predecessor behind.
+    fn retain(&self, project: &Project) {
+        let sources: HashSet<u64> = project.jamo.values().map(hash).collect();
+        let pens: HashSet<Pen> = project.variants.iter().map(|v| v.pen).collect();
+        self.made.lock().unwrap().retain(|k, _| sources.contains(&k.0) && pens.contains(&k.3));
+        self.joined
+            .lock()
+            .unwrap()
+            .retain(|k, _| sources.contains(&k.0) && sources.contains(&k.1) && pens.contains(&k.5));
+    }
+
     /// `source` is the hash of `jamo`'s strokes.
     #[allow(clippy::too_many_arguments)]
     fn render(&self, jamo: &Jamo, source: u64, w: usize, h: usize, pen: Pen, neighbor: Neighbor, half: bool) -> Arc<Vec<Candidate>> {
@@ -1276,10 +1289,12 @@ fn typeset_variant(project: &Project, variant: &Variant, cache: &Cache) -> Resul
 
 /// Every variant of the project, one thread each.
 pub fn typeset(project: &Project, cache: &Cache) -> Result<Vec<Font>, Diag> {
-    std::thread::scope(|scope| {
+    let fonts = std::thread::scope(|scope| {
         let running: Vec<_> = project.variants.iter().map(|v| scope.spawn(move || typeset_variant(project, v, cache))).collect();
         running.into_iter().map(|t| t.join().expect("typesetting thread panicked")).collect()
-    })
+    });
+    cache.retain(project);
+    fonts
 }
 
 /// Syllables that some frame, of any size and any allowed gap, draws with every stroke at full
