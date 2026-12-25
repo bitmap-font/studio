@@ -266,6 +266,8 @@ pub struct Candidate {
     pub abutting: usize,
     /// source strokes without a pixel of their own, see [`invisible`]
     pub invisible: usize,
+    /// source strokes drawn thinner than the pen, one bit each in the order of the source
+    pub thinned: u64,
     /// human readable description of the line placement
     pub how: String,
     /// pixels at the top-left and bottom-left corners, for the paint style
@@ -571,6 +573,15 @@ fn degrade(shape: &Shape, width: usize, height: usize, pen: Pen, neighbor: Neigh
         for mut c in render_with(shape, width, height, thin, pen, neighbor, weights, keep, half) {
             let before = c.terms[LAST_RESORT];
             c.terms[THIN] += penalty;
+            // a thinner upright pen leaves level strokes as they are, a thinner level pen uprights
+            for (i, s) in shape.strokes.iter().enumerate() {
+                let narrower = match *s {
+                    Stroke::Segment(a, b) if thin.tx < pen.tx => a.1 != b.1,
+                    Stroke::Segment(a, b) => a.0 != b.0,
+                    Stroke::Ellipse(..) => true,
+                };
+                c.thinned |= u64::from(narrower) << i;
+            }
             c.terms[LAST_RESORT] = last_resort(&c.terms, shape.strokes.len(), pen, c.abutting, c.invisible, weights);
             c.cost += penalty + c.terms[LAST_RESORT] - before;
             c.how.push_str(note);
@@ -1021,6 +1032,10 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, demand: Pen
                         let thinned = choice.iter().filter(|c| matches!(c, Line::Thin | Line::ThinInner)).count();
                         terms[LAST_RESORT] = last_resort(&terms, thinned, pen, abutting, invisible, w);
                     }
+                    let thin_strokes = (choice.iter().zip(&lines))
+                        .filter(|(c, _)| matches!(c, Line::Thin | Line::ThinInner))
+                        .flat_map(|(_, &l)| horizontal.iter().filter(move |s| s.a.1 == l).map(|s| s.stroke))
+                        .fold(0u64, |mask, stroke| mask | 1 << stroke);
                     let cost = terms.iter().sum::<f64>();
                     let worst = found.len() >= keep && cost >= found.last().map_or(f64::MAX, |f| f.0.cost);
                     let existing = found.iter().position(|f| f.0.bitmap == bitmap);
@@ -1041,6 +1056,7 @@ fn render_with(shape: &Shape, width: usize, height: usize, pen: Pen, demand: Pen
                                 cost,
                                 strokes: strokes.clone(),
                                 invisible,
+                                thinned: thin_strokes,
                                 abutting,
                                 how,
                                 top_left,

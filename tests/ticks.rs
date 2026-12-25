@@ -1,9 +1,9 @@
 //! Side strokes of the thick variants: they show, asking for that moved no frame that already
-//! showed them, and no syllable reads worse for it.
+//! showed them, and no syllable reads or is drawn worse for it.
 
 use std::path::Path;
 
-use bitkodi::audit::audit;
+use bitkodi::audit::{audit, thin_strokes};
 use bitkodi::check::check_dir;
 use bitkodi::typeset::{decompose, Font, Form};
 
@@ -122,4 +122,25 @@ fn no_vowel_and_coda_tells_its_onsets_apart_worse() {
         }
     }
     assert!(worse.is_empty(), "{} cells, e.g. {:?}", worse.len(), &worse[..worse.len().min(8)]);
+}
+
+#[test]
+fn no_syllable_has_more_thin_strokes_than_before() {
+    let fonts = load();
+    for id in ["8x2", "16"] {
+        let font = fonts.iter().find(|f| f.variant.id == id).expect("the variant");
+        // syllables not listed had none
+        let before = |c: char| {
+            measured("thin")
+                .find(|f| f[1] == id && f[3].contains(c))
+                .map_or(0, |f| f[2].parse::<usize>().expect("a count"))
+        };
+        let more: String = font.glyphs.iter().filter(|g| thin_strokes(&g.parts) > before(g.char)).map(|g| g.char).collect();
+        assert!(
+            more.is_empty(),
+            "{id}: {} syllables with more thin strokes, e.g. {}",
+            more.chars().count(),
+            more.chars().take(20).collect::<String>()
+        );
+    }
 }

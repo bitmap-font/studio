@@ -334,6 +334,7 @@ impl<'a> Pieces<'a> {
                     cost: terms.iter().sum(),
                     strokes,
                     invisible: a.invisible + b.invisible + unseen,
+                    thinned: a.thinned | b.thinned << a.strokes.len(),
                     abutting: a.abutting + b.abutting + abutting,
                     how: format!("{}({left}) {} {spacing:+} {}({right}) {}", parts.0, a.how, parts.1, b.how),
                     top_left: [a.top_left.clone(), shift(&b.top_left)].concat(),
@@ -758,6 +759,8 @@ fn syllables_of(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame) ->
 struct Standing {
     unreadable: Vec<bool>,
     closed: Vec<bool>,
+    /// strokes drawn thinner than the pen
+    thinned: Vec<usize>,
     /// pairs of onsets whose syllables are no more than `NEAR` pixels apart
     alike: usize,
     /// the pixels between the two closest
@@ -772,6 +775,7 @@ impl Standing {
         Standing {
             unreadable: syllables.iter().map(|c| audit::unreadable(&c.parts)).collect(),
             closed: syllables.iter().map(|c| !audit::lost_insides_of(&c.bitmap, &c.parts).is_empty()).collect(),
+            thinned: syllables.iter().map(|c| audit::thin_strokes(&c.parts)).collect(),
             alike: between.iter().filter(|&&d| d <= NEAR).count(),
             nearest: between.into_iter().min().expect("19 onsets"),
         }
@@ -781,6 +785,11 @@ impl Standing {
     fn reads_as_well(&self, before: &Standing) -> bool {
         let kept = |now: &[bool], then: &[bool]| now.iter().zip(then).all(|(&now, &then)| then || !now);
         kept(&self.unreadable, &before.unreadable) && kept(&self.closed, &before.closed)
+    }
+
+    /// No syllable has more strokes drawn thinner than the pen.
+    fn draws_as_thick(&self, before: &Standing) -> bool {
+        self.thinned.iter().zip(&before.thinned).all(|(now, then)| now <= then)
     }
 
     /// No more onsets look alike, and none closer than the closest did, up to `NEAR`.
@@ -813,7 +822,7 @@ fn may_replace(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame, oth
         return false;
     }
     let now = Standing::of(&syllables);
-    now.reads_as_well(before) && now.tells_apart_as_well(before)
+    now.reads_as_well(before) && now.tells_apart_as_well(before) && now.draws_as_thick(before)
 }
 
 type Chosen = HashMap<VowelCoda, Arc<FrameChoice>>;

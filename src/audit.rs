@@ -88,6 +88,15 @@ pub(crate) fn unreadable(parts: &[(Rect, Arc<Piece>)]) -> bool {
     parts.iter().any(|(_, p)| p.replaced.is_none() && p.candidates[0].terms[LAST_RESORT] >= UNREADABLE)
 }
 
+/// Strokes of these parts drawn thinner than the pen. A hand drawn part is not judged.
+pub fn thin_strokes(parts: &[(Rect, Arc<Piece>)]) -> usize {
+    parts
+        .iter()
+        .filter(|(_, p)| p.replaced.is_none())
+        .map(|(_, p)| p.candidates[0].thinned.count_ones() as usize)
+        .sum()
+}
+
 /// Whether two parts of the glyph have fewer than `gap` blank pixels between them.
 fn closer(glyph: &Glyph, gap: usize) -> bool {
     let drawn: Vec<Bitmap> = glyph
