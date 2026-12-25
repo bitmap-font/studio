@@ -41,6 +41,15 @@ pub fn copy_project(to: &Path) {
     std::fs::create_dir_all(to.join("overrides")).unwrap();
 }
 
+/// The shipped project without its emoji pictures: what the checks of the Hangul look at.
+pub fn copy_without_emoji(to: &Path) {
+    copy_project(to);
+    for entry in std::fs::read_dir(source_project().join("overrides")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::copy(&path, to.join("overrides").join(path.file_name().unwrap())).unwrap();
+    }
+}
+
 pub fn run(args: &[&str]) -> Output {
     Command::new(BIN).args(args).output().unwrap()
 }

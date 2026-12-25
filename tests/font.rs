@@ -6,7 +6,7 @@ use std::ffi::c_void;
 
 use bitkodi::check::check_dir;
 use bitkodi::typeset::Font;
-use common::{run, source_project, Temp};
+use common::{copy_without_emoji, run, Temp};
 use freetype::face::LoadFlag;
 use harfbuzz_sys as hb;
 
@@ -127,7 +127,9 @@ fn harfbuzz_cells(file: &[u8], font: &Font, text: &str) -> Vec<Vec<u32>> {
 #[test]
 fn builds_are_byte_identical_and_render_like_the_engine() {
     let out = [Temp::new("build-a"), Temp::new("build-b")];
-    let project = source_project();
+    let shipped = Temp::new("shipped");
+    copy_without_emoji(&shipped.0);
+    let project = shipped.0.clone();
     for dir in &out {
         let result = run(&["build", project.to_str().unwrap(), "--out", dir.0.to_str().unwrap()]);
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));

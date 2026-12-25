@@ -7,7 +7,8 @@ use std::path::Path;
 
 use bitkodi::check::check_dir;
 use bitkodi::emoji::{parse_name, text_default, Picture, Sequence};
-use bitkodi::typeset::Font;
+use bitkodi::engine::Bitmap;
+use bitkodi::typeset::{Font, Glyph};
 use harfbuzz_sys as hb;
 
 const SIDE: usize = 14;
@@ -342,6 +343,20 @@ fn html(fonts: &[(&str, String)]) -> String {
     out
 }
 
+/// The keycap needs a `1` of this font's own, which Bitkodi does not draw yet.
+fn with_one(mut font: Font, like: Glyph) -> Font {
+    let mut bitmap = Bitmap::new(font.variant.draw.0, font.variant.draw.1);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            if keycap(x, y) == Some(WHITE) {
+                bitmap.set(x, y);
+            }
+        }
+    }
+    font.glyphs.insert(0, Glyph { char: '1', bitmap, ..like });
+    font
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = root.join("target/emoji-probe");
@@ -350,12 +365,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let checked = check_dir(&root.join("fonts/bitkodi"), &Default::default());
     let (project, fonts) = checked.result.ok_or("fonts/bitkodi does not pass check")?;
     let font = fonts.into_iter().find(|f| f.variant.id == "16").ok_or("no variant 16")?;
-    let pictures = draw();
-    let write = |font: &Font, pictures: &Pictures, family: &str| bitkodi::ttf::write(font, pictures, family, project.timestamp);
+    let like = font.glyphs.first().ok_or("no syllable")?.clone();
     let empty = Font {
         variant: font.variant.clone(),
         glyphs: Vec::new(),
     };
+    let empty = with_one(empty, like.clone());
+    let font = with_one(font, like);
+    let pictures = draw();
+    let write = |font: &Font, pictures: &Pictures, family: &str| bitkodi::ttf::write(font, pictures, family, project.timestamp);
 
     let sources = out.join("emoji/14x14");
     std::fs::create_dir_all(&sources)?;

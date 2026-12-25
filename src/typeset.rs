@@ -1130,7 +1130,7 @@ fn rank_frames(pieces: &mut Pieces, stages: [Option<char>; 3]) -> Vec<Ranked> {
     all
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Glyph {
     pub char: char,
     /// the drawing area; the margin of the cell is implicit

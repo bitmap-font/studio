@@ -248,8 +248,12 @@ pub fn write(font: &Font, emoji: &BTreeMap<Sequence, Picture>, family: &str, tim
     let descent = upem - ascent;
 
     // .notdef, the syllables, an empty glyph for the space, then the emoji
+    let space_id = font.glyphs.len() as u16 + 1;
+    let mut map: BTreeMap<u32, u16> = font.glyphs.iter().zip(1..).map(|(g, id)| (g.char as u32, id)).collect();
+    map.insert(0x20, space_id);
     let missing = notdef(v.draw);
-    let color = color::build(emoji, v.draw, &missing, unit, font.glyphs.len() + 2)?;
+    let color = color::build(emoji, &map, v.draw, &missing, unit, font.glyphs.len() + 2)?;
+    map.extend(&color.cmap);
     let space = Bitmap::new(v.draw.0, v.draw.1);
     let outlines: Vec<Outline> = std::iter::once(&missing)
         .chain(font.glyphs.iter().map(|g| &g.bitmap))
@@ -263,19 +267,16 @@ pub fn write(font: &Font, emoji: &BTreeMap<Sequence, Picture>, family: &str, tim
     let y_min = inked().map(|o| o.y_min).min().unwrap_or(0);
     let x_max = inked().map(|o| o.x_max).max().unwrap_or(0);
     let y_max = inked().map(|o| o.y_max).max().unwrap_or(0);
-    let space_id = font.glyphs.len() as u16 + 1;
-    let mut map: BTreeMap<u32, u16> = font.glyphs.iter().zip(1..).map(|(g, id)| (g.char as u32, id)).collect();
-    map.insert(0x20, space_id);
-    map.extend(&color.cmap);
     let first = map.keys().next().map_or(0, |&c| c.min(0xFFFF) as i32);
     let last = map.keys().next_back().map_or(0, |&c| c.min(0xFFFF) as i32);
     let beyond_bmp = map.keys().any(|&c| c > 0xFFFF);
 
     let (mut glyf, mut loca, mut hmtx) = (Vec::new(), Vec::new(), Vec::new());
-    for o in &outlines {
+    for (id, o) in (0u16..).zip(&outlines) {
         u32be(&mut loca, glyf.len() as u32);
         glyf.extend(&o.data);
-        words(&mut hmtx, &[advance, o.x_min]);
+        let width = if color.zero_width.contains(&id) { 0 } else { advance };
+        words(&mut hmtx, &[width, o.x_min]);
     }
     u32be(&mut loca, glyf.len() as u32);
 

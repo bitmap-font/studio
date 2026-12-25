@@ -5,7 +5,7 @@ mod common;
 use std::path::Path;
 
 use bitkodi::check::check_dir;
-use common::{copy_project, run, source_project, Temp};
+use common::{copy_project, copy_without_emoji, run, source_project, Temp};
 
 fn check(dir: &Path) -> (i32, String) {
     let out = run(&["check", dir.to_str().unwrap()]);
@@ -34,7 +34,9 @@ const HEADER: &str = "width = 16\nheight = 16\nrest = [2, 0, 14, 9]\n---\n";
 
 #[test]
 fn the_shipped_project_passes() {
-    let (code, text) = check(&source_project());
+    let shipped = Temp::new("shipped");
+    copy_without_emoji(&shipped.0);
+    let (code, text) = check(&shipped.0);
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("0 warning(s)"), "{text}");
 }

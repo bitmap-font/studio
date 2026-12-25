@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use crate::emoji::{invisible, text_default, Picture, Sequence, VS15, VS16};
+use crate::emoji::{blocker, invisible, text_default, Picture, Sequence, VS15, VS16};
 use crate::engine::Bitmap;
 use crate::ttf::{contours, u16be, u32be, words};
 
@@ -26,6 +26,8 @@ pub struct Color {
     /// cmap format 14, empty without a variation sequence
     pub variations: Vec<u8>,
     pub longest_ligature: usize,
+    /// glyphs of characters that are never seen: they take no width
+    pub zero_width: BTreeSet<u16>,
 }
 
 struct Glyphs {
@@ -99,8 +101,10 @@ fn spellings(sequence: &[u32], cmap: &BTreeMap<u32, u16>, presented: &BTreeMap<u
     })
 }
 
-/// Lays out the glyphs for `pictures`, the first of them taking id `first`.
-pub fn build(pictures: &BTreeMap<Sequence, Picture>, draw: (usize, usize), missing: &Bitmap, unit: i32, first: usize) -> Result<Color, String> {
+/// Lays out the glyphs for `pictures`, the first of them taking id `first`. `text` is the cmap of
+/// the glyphs before them, which stay what their characters show as text.
+pub fn build(pictures: &BTreeMap<Sequence, Picture>, text: &BTreeMap<u32, u16>, draw: (usize, usize), missing: &Bitmap, unit: i32, first: usize) -> Result<Color, String> {
+    let pictures: BTreeMap<&Sequence, &Picture> = pictures.iter().filter(|p| blocker(p.0, pictures, |c| text.contains_key(&c)).is_none()).collect();
     if pictures.is_empty() {
         return Ok(Color::default());
     }
@@ -113,16 +117,29 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, draw: (usize, usize), missi
     let mut presented = BTreeMap::new();
     let (mut as_text, mut as_emoji) = (BTreeSet::new(), BTreeMap::new());
 
-    let characters: BTreeSet<u32> = pictures.keys().flatten().copied().chain([VS16]).collect();
+    let characters: BTreeSet<u32> = pictures.keys().copied().flatten().copied().chain([VS16]).collect();
+    let mut zero_width = BTreeSet::new();
     for &c in &characters {
-        let Some(picture) = pictures.get(&vec![c]) else {
-            let shape = if invisible(c) { &blank } else { missing };
-            cmap.insert(c, glyphs.push(shape.clone())?);
+        let Some(&picture) = pictures.get(&vec![c]) else {
+            let glyph = match text.get(&c) {
+                Some(&glyph) => glyph,
+                None if invisible(c) => {
+                    let glyph = glyphs.push(blank.clone())?;
+                    zero_width.insert(glyph);
+                    glyph
+                }
+                None => glyphs.push(missing.clone())?,
+            };
+            cmap.insert(c, glyph);
             continue;
         };
         let silhouette = mask(picture, |_| true);
         if text_default(c) {
-            cmap.insert(c, glyphs.push(silhouette.clone())?);
+            let mono = match text.get(&c) {
+                Some(&glyph) => glyph,
+                None => glyphs.push(silhouette.clone())?,
+            };
+            cmap.insert(c, mono);
             let colour = glyphs.push(silhouette)?;
             coloured.push((colour, picture));
             presented.insert(c, colour);
@@ -139,7 +156,7 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, draw: (usize, usize), missi
     // first glyph to (the rest, the ligature), longest first
     let mut ligatures: BTreeMap<u16, Vec<(Vec<u16>, u16)>> = BTreeMap::new();
     let mut longest = 0;
-    for (sequence, picture) in pictures.iter().filter(|(s, _)| s.len() > 1) {
+    for (&sequence, &picture) in pictures.iter().filter(|(s, _)| s.len() > 1) {
         let glyph = glyphs.push(mask(picture, |_| true))?;
         coloured.push((glyph, picture));
         for spelling in spellings(sequence, &cmap, &presented) {
@@ -229,6 +246,7 @@ pub fn build(pictures: &BTreeMap<Sequence, Picture>, draw: (usize, usize), missi
         cmap,
         tables,
         longest_ligature: longest,
+        zero_width,
     })
 }
 

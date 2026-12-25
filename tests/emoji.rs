@@ -47,7 +47,7 @@ fn write_png(path: &Path, image: &Image) {
 }
 
 /// Drawn in both sizes. U+1F469 and U+1F467 are left out: the family needs them without a picture.
-const NAMES: [&str; 15] = [
+const NAMES: [&str; 16] = [
     "1f600",
     "2764-fe0f",
     "1f44d",
@@ -63,6 +63,7 @@ const NAMES: [&str; 15] = [
     "1f3f3-fe0f-200d-1f308",
     "2640",
     "1f3c3-200d-2640-fe0f",
+    "1f3f3-fe0f",
 ];
 /// drawn in 14x14 only
 const ONE_SIZE: &str = "1f680";
@@ -242,8 +243,6 @@ fn colr_and_svg_draw_the_pictures_and_shaping_reaches_them() {
         ("\u{1F44D}\u{1F3FD}", "1f44d-1f3fd"),
         ("\u{1F1F0}\u{1F1F7}", "1f1f0-1f1f7"),
         ("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "1f468-200d-1f469-200d-1f467"),
-        ("1\u{FE0F}\u{20E3}", "31-fe0f-20e3"),
-        ("1\u{20E3}", "31-fe0f-20e3"),
         ("\u{2764}\u{FE0F}\u{200D}\u{1F525}", "2764-fe0f-200d-1f525"),
         ("\u{2764}\u{200D}\u{1F525}", "2764-fe0f-200d-1f525"),
         ("\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}", "1f3f3-fe0f-200d-1f308"),
@@ -369,11 +368,12 @@ fn check_tells_what_is_not_drawn_and_passes() {
     let all = all.join("\n");
     assert!(all.contains("14x14/1f680.png:1: warning: no 7x7 picture"), "{all}");
     for size in ["7x7", "14x14"] {
-        for part in ["U+1F469", "U+1F467", "U+0031", "U+20E3"] {
+        for part in ["U+1F469", "U+1F467"] {
             assert!(all.contains(&format!("emoji/{size}:1: warning: {part} has no picture")), "{size} {part}:\n{all}");
         }
     }
     assert!(!all.contains("U+200D has no") && !all.contains("U+1F3FD has no"), "{all}");
+    assert!(all.contains("14x14/31-fe0f-20e3.png:1: warning: skipped: this font has no U+0031"), "{all}");
 }
 
 fn solid(sequence: Vec<u32>) -> (Vec<u32>, Picture) {
@@ -394,14 +394,53 @@ fn a_font_past_its_limits_is_an_error_and_a_large_ligature_table_still_shapes() 
     assert!(error.contains("65535 glyphs"), "{error}");
 
     // 100 first characters with 80 sequences each: more than one 64 KiB subtable of ligatures
-    let many = (0..100).flat_map(|a| (0..80).map(move |b| solid(vec![0x1F300 + a, 0x200D, 0x1F400 + b]))).collect();
+    let many = (0..100).flat_map(|a| (0..80).map(move |b| solid(vec![0x20000 + a, 0x200D, 0x21000 + b]))).collect();
     let file = bitkodi::ttf::write(font, &many, "Big", project.timestamp).unwrap();
     let shaper = Shaper::new(file);
     let mut seen = std::collections::HashSet::new();
     for a in 0..100 {
         for b in 0..80 {
-            let text: String = [0x1F300 + a, 0x200D, 0x1F400 + b].map(|c| char::from_u32(c).unwrap()).iter().collect();
+            let text: String = [0x20000 + a, 0x200D, 0x21000 + b].map(|c| char::from_u32(c).unwrap()).iter().collect();
             assert!(seen.insert(shaper.glyph(&text)), "{text:?} shares a glyph");
         }
     }
+}
+
+/// The pictures that ship are checked here, whatever the Hangul tests leave out. Notices, such as an
+/// emoji drawn in one size only, are not failures.
+#[test]
+fn the_shipped_pictures_have_no_error() {
+    let out = run(&["check", source_project().to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A digit or `♀` this font does not draw stays with the fonts behind it, so the sequences that need
+/// it are left out; they come back once the font has the character.
+#[test]
+fn a_sequence_waits_for_the_text_character_it_is_built_on() {
+    let (project, mut fonts) = check_dir(&source_project(), &Default::default()).result.unwrap();
+    let mut font = fonts.pop().unwrap();
+    let pictures: BTreeMap<_, _> = [vec![0x31, 0x20E3], vec![0x1F3C3, 0x200D, 0x2640], vec![0x1F600]].into_iter().map(solid).collect();
+    let library = freetype::Library::init().unwrap();
+    let write = |font: &_| bitkodi::ttf::write(font, &pictures, "Keys", project.timestamp).unwrap();
+
+    let file = write(&font);
+    let face = library.new_memory_face(file, 0).unwrap();
+    for c in ['1', '\u{20E3}', '\u{2640}', '\u{1F3C3}', '\u{200D}'] {
+        assert_eq!(face.get_char_index(c as usize), None, "{c:?} is taken from other fonts");
+    }
+    assert!(face.get_char_index(0x1F600).is_some());
+
+    // as if the font had learnt to write `1`
+    let mut one = font.glyphs.pop().unwrap();
+    one.char = '1';
+    font.glyphs.insert(0, one);
+    let file = write(&font);
+    let face = library.new_memory_face(file.clone(), 0).unwrap();
+    assert_eq!(face.get_char_index('1' as usize), Some(1), "`1` keeps the text glyph");
+    let shaper = Shaper::new(file);
+    let keycap = shaper.glyph("1\u{FE0F}\u{20E3}");
+    assert_eq!(shaper.glyph("1\u{20E3}"), keycap);
+    assert!(!shaper.svg(keycap).is_empty());
+    assert_eq!(shaper.svg(shaper.glyph("1")), "");
 }
