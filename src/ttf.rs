@@ -1,22 +1,25 @@
 //! A minimal TrueType writer: one simple glyph per syllable, pixel outlines, fixed timestamps.
+//! Colour emoji come from [`crate::color`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::color;
+use crate::emoji::{Picture, Sequence};
 use crate::engine::Bitmap;
 use crate::typeset::Font;
 
 type Point = (i32, i32);
 
-fn u16be(out: &mut Vec<u8>, v: u16) {
+pub(crate) fn u16be(out: &mut Vec<u8>, v: u16) {
     out.extend(v.to_be_bytes());
 }
 fn i16be(out: &mut Vec<u8>, v: i16) {
     out.extend(v.to_be_bytes());
 }
-fn u32be(out: &mut Vec<u8>, v: u32) {
+pub(crate) fn u32be(out: &mut Vec<u8>, v: u32) {
     out.extend(v.to_be_bytes());
 }
-fn words(out: &mut Vec<u8>, list: &[i32]) {
+pub(crate) fn words(out: &mut Vec<u8>, list: &[i32]) {
     for &v in list {
         u16be(out, v as u16);
     }
@@ -161,8 +164,82 @@ fn notdef(draw: (usize, usize)) -> Bitmap {
     b
 }
 
-/// Serialises one variant. `timestamp` is in seconds since 1904-01-01.
-pub fn write(font: &Font, family: &str, timestamp: i64) -> Vec<u8> {
+/// cmap format 4: runs of BMP characters whose glyphs follow each other, then the terminator.
+fn format4(map: &BTreeMap<u32, u16>) -> Vec<u8> {
+    // (first code, last code, delta from code to glyph)
+    let mut segments: Vec<(u32, u32, i32)> = Vec::new();
+    for (&code, &glyph) in map.range(..0xFFFF) {
+        let delta = glyph as i32 - code as i32;
+        match segments.last_mut() {
+            Some(last) if last.1 + 1 == code && last.2 == delta => last.1 = code,
+            _ => segments.push((code, code, delta)),
+        }
+    }
+    segments.push((0xFFFF, 0xFFFF, 1));
+    let n = segments.len() as i32;
+    let search = 2 << n.ilog2();
+    let mut out = Vec::new();
+    words(&mut out, &[4, 16 + 8 * n, 0, 2 * n, search, n.ilog2() as i32, 2 * n - search]);
+    words(&mut out, &segments.iter().map(|s| s.1 as i32).collect::<Vec<_>>());
+    u16be(&mut out, 0);
+    words(&mut out, &segments.iter().map(|s| s.0 as i32).collect::<Vec<_>>());
+    words(&mut out, &segments.iter().map(|s| s.2).collect::<Vec<_>>());
+    out.resize(out.len() + 2 * segments.len(), 0); // no glyph id array
+    out
+}
+
+/// cmap format 12: every character, those beyond the BMP included.
+fn format12(map: &BTreeMap<u32, u16>) -> Vec<u8> {
+    let mut groups: Vec<(u32, u32, u32)> = Vec::new();
+    for (&code, &glyph) in map {
+        match groups.last_mut() {
+            Some(last) if last.1 + 1 == code && last.2 + (code - last.0) == glyph as u32 => last.1 = code,
+            _ => groups.push((code, code, glyph as u32)),
+        }
+    }
+    let mut out = Vec::new();
+    words(&mut out, &[12, 0]);
+    for v in [16 + 12 * groups.len(), 0, groups.len()] {
+        u32be(&mut out, v as u32);
+    }
+    for (first, last, glyph) in groups {
+        for v in [first, last, glyph] {
+            u32be(&mut out, v);
+        }
+    }
+    out
+}
+
+/// The encoding records, sorted by platform and encoding, then the subtables they point to.
+fn cmap(map: &BTreeMap<u32, u16>, variations: Vec<u8>) -> Vec<u8> {
+    // (platform and encoding records, subtable): format 4 serves both platforms
+    let mut subtables = vec![(vec![(0, 3), (3, 1)], format4(map))];
+    if !variations.is_empty() {
+        subtables.push((vec![(0, 5)], variations));
+    }
+    if map.keys().any(|&c| c > 0xFFFF) {
+        subtables.push((vec![(3, 10)], format12(map)));
+    }
+    let mut offset = 4 + 8 * subtables.iter().map(|s| s.0.len()).sum::<usize>();
+    let mut records = Vec::new();
+    for (encodings, data) in &subtables {
+        records.extend(encodings.iter().map(|&e| (e, offset)));
+        offset += data.len();
+    }
+    records.sort();
+    let mut out = Vec::new();
+    words(&mut out, &[0, records.len() as i32]);
+    for ((platform, encoding), offset) in records {
+        words(&mut out, &[platform, encoding]);
+        u32be(&mut out, offset as u32);
+    }
+    out.extend(subtables.into_iter().flat_map(|s| s.1));
+    out
+}
+
+/// Serialises one variant. `emoji` are pictures the size of its drawing area. `timestamp` is in
+/// seconds since 1904-01-01.
+pub fn write(font: &Font, emoji: &BTreeMap<Sequence, Picture>, family: &str, timestamp: i64) -> Result<Vec<u8>, String> {
     let v = &font.variant;
     let unit = (1024 / v.cell.1) as i32;
     let upem = unit * v.cell.1 as i32;
@@ -170,11 +247,14 @@ pub fn write(font: &Font, family: &str, timestamp: i64) -> Vec<u8> {
     let ascent = unit * v.draw.1 as i32;
     let descent = upem - ascent;
 
-    // .notdef, the syllables, then an empty glyph for the space
+    // .notdef, the syllables, an empty glyph for the space, then the emoji
+    let missing = notdef(v.draw);
+    let color = color::build(emoji, v.draw, &missing, unit, font.glyphs.len() + 2)?;
     let space = Bitmap::new(v.draw.0, v.draw.1);
-    let outlines: Vec<Outline> = std::iter::once(&notdef(v.draw))
+    let outlines: Vec<Outline> = std::iter::once(&missing)
         .chain(font.glyphs.iter().map(|g| &g.bitmap))
         .chain([&space])
+        .chain(&color.glyphs)
         .map(|b| outline(b, unit))
         .collect();
     let count = outlines.len() as u16;
@@ -183,8 +263,13 @@ pub fn write(font: &Font, family: &str, timestamp: i64) -> Vec<u8> {
     let y_min = inked().map(|o| o.y_min).min().unwrap_or(0);
     let x_max = inked().map(|o| o.x_max).max().unwrap_or(0);
     let y_max = inked().map(|o| o.y_max).max().unwrap_or(0);
-    let first = font.glyphs.first().map_or(0, |g| g.char as u32) as u16;
-    let last = font.glyphs.last().map_or(0, |g| g.char as u32) as u16;
+    let space_id = font.glyphs.len() as u16 + 1;
+    let mut map: BTreeMap<u32, u16> = font.glyphs.iter().zip(1..).map(|(g, id)| (g.char as u32, id)).collect();
+    map.insert(0x20, space_id);
+    map.extend(&color.cmap);
+    let first = map.keys().next().map_or(0, |&c| c.min(0xFFFF) as i32);
+    let last = map.keys().next_back().map_or(0, |&c| c.min(0xFFFF) as i32);
+    let beyond_bmp = map.keys().any(|&c| c > 0xFFFF);
 
     let (mut glyf, mut loca, mut hmtx) = (Vec::new(), Vec::new(), Vec::new());
     for o in &outlines {
@@ -220,27 +305,15 @@ pub fn write(font: &Font, family: &str, timestamp: i64) -> Vec<u8> {
     let half = upem / 2;
     words(&mut os2, &[half, half, 0, descent, half, half, 0, ascent / 2, unit, ascent / 2, 0]);
     os2.extend([0; 10]); // panose
-    for bits in [0u32, 1 << (56 - 32), 0, 0] {
-        u32be(&mut os2, bits); // Hangul Syllables
+                         // Hangul Syllables, and Non-Plane 0
+    for bits in [0u32, 1 << (56 - 32) | u32::from(beyond_bmp) << (57 - 32), 0, 0] {
+        u32be(&mut os2, bits);
     }
     os2.extend(*b"BTKD");
-    words(&mut os2, &[0x00C0, 0x20, last as i32, ascent, -descent, 0, ascent, descent]);
+    words(&mut os2, &[0x00C0, first, last, ascent, -descent, 0, ascent, descent]);
     u32be(&mut os2, 1 << 19); // code page 949
     u32be(&mut os2, 0);
-    words(&mut os2, &[ascent / 2, ascent, 0, 0x20, 0]);
-
-    let mut cmap = Vec::new();
-    words(&mut cmap, &[0, 2, 0, 3]);
-    u32be(&mut cmap, 20);
-    words(&mut cmap, &[3, 1]);
-    u32be(&mut cmap, 20);
-    // format 4: the space, the syllable block and the required terminator segment
-    words(&mut cmap, &[4, 40, 0, 6, 4, 1, 2]);
-    let to_space = count as i32 - 1 - 0x20;
-    words(
-        &mut cmap,
-        &[0x20, last as i32, 0xFFFF, 0, 0x20, first as i32, 0xFFFF, to_space, 1 - first as i32, 1, 0, 0, 0],
-    );
+    words(&mut os2, &[ascent / 2, ascent, 0, 0x20, color.longest_ligature as i32]);
 
     let style = "Regular";
     let postscript: String = family.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>() + "-" + style;
@@ -269,10 +342,9 @@ pub fn write(font: &Font, family: &str, timestamp: i64) -> Vec<u8> {
     u32be(&mut post, 1); // monospaced
     post.extend([0; 16]);
 
-    // tables must be listed in tag order
-    let tables: [(&[u8; 4], Vec<u8>); 10] = [
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
         (b"OS/2", os2),
-        (b"cmap", cmap),
+        (b"cmap", cmap(&map, color.variations)),
         (b"glyf", glyf),
         (b"head", head),
         (b"hhea", hhea),
@@ -282,6 +354,9 @@ pub fn write(font: &Font, family: &str, timestamp: i64) -> Vec<u8> {
         (b"name", name),
         (b"post", post),
     ];
+    tables.extend(color.tables);
+    // tables must be listed in tag order
+    tables.sort_by_key(|t| t.0);
     let mut file = Vec::new();
     u32be(&mut file, 0x0001_0000);
     words(&mut file, &[tables.len() as i32, 128, 3, tables.len() as i32 * 16 - 128]);
@@ -303,5 +378,5 @@ pub fn write(font: &Font, family: &str, timestamp: i64) -> Vec<u8> {
     }
     let adjustment = 0xB1B0_AFBAu32.wrapping_sub(checksum(&file));
     file[head_at + 8..head_at + 12].copy_from_slice(&adjustment.to_be_bytes());
-    file
+    Ok(file)
 }

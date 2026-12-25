@@ -1,5 +1,7 @@
 pub mod audit;
 pub mod check;
+pub mod color;
+pub mod emoji;
 pub mod engine;
 pub mod overrides;
 pub mod project;

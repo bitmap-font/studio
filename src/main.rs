@@ -49,6 +49,14 @@ fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// `numGlyphs` of the `maxp` table.
+fn glyph_count(font: &[u8]) -> u16 {
+    let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+    let record = font[12..12 + 16 * tables].chunks(16).find(|r| &r[..4] == b"maxp").expect("maxp");
+    let at = u32::from_be_bytes([record[8], record[9], record[10], record[11]]) as usize;
+    u16::from_be_bytes([font[at + 4], font[at + 5]])
+}
+
 fn run(args: &Args) -> Result<bool, String> {
     if args.command == "review" {
         bitkodi::review::serve(&args.project, &args.base, args.port)?;
@@ -63,6 +71,14 @@ fn run(args: &Args) -> Result<bool, String> {
         eprintln!("{errors} error(s), {} warning(s)", checked.diags.len() - errors);
         return Ok(false);
     };
+    // a font too large to write is an error of `check` as much as of `build`
+    let mut files = Vec::new();
+    for font in &fonts {
+        let v = &font.variant;
+        let emoji = checked.emoji.scaled(v.emoji, v.draw.0);
+        let bytes = bitkodi::ttf::write(font, &emoji, &v.name, project.timestamp).map_err(|e| format!("variant `{}`: {e}", v.id))?;
+        files.push(bytes);
+    }
     if args.command == "check" {
         println!("ok: {} variants x 11172 syllables, {} warning(s)", fonts.len(), checked.diags.len());
         for font in &fonts {
@@ -83,9 +99,8 @@ fn run(args: &Args) -> Result<bool, String> {
         return Ok(true);
     }
     std::fs::create_dir_all(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
-    for font in &fonts {
+    for (font, bytes) in fonts.iter().zip(files) {
         let v = &font.variant;
-        let bytes = bitkodi::ttf::write(font, &v.name, project.timestamp);
         let path = args.out.join(format!("{}-{}.ttf", project.name, v.id));
         save(&path, &bytes)?;
 
@@ -108,7 +123,7 @@ fn run(args: &Args) -> Result<bool, String> {
             "{} {} bytes, {} glyphs; identical: {} groups / {syllables} syllables ({})",
             path.display(),
             bytes.len(),
-            font.glyphs.len() + 2,
+            glyph_count(&bytes),
             groups.len(),
             duplicates_path.display()
         );

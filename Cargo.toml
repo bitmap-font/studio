@@ -10,6 +10,8 @@ toml = "0.8"
 notify = "8"
 # review: 웹 페이지로 보내는 JSON의 이스케이프
 serde_json = "1"
+# 이모지 원본 PNG를 읽는다
+png = "0.18"
 
 [dev-dependencies]
 # TTF를 외부 구현으로 다시 그려 엔진 비트맵과 대조한다(테스트 전용)

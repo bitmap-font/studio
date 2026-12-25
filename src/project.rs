@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
+use crate::emoji;
 use crate::engine::Pen;
 use crate::overrides::{self, Override};
 use crate::source::{self, Diag, Shape};
@@ -24,6 +25,8 @@ pub struct Variant {
     pub cell: (usize, usize),
     pub draw: (usize, usize),
     pub pen: Pen,
+    /// which emoji pictures it draws, by their side length; scaled up to the drawing area
+    pub emoji: Option<usize>,
     /// protrude the top-left corner and clip the bottom-left one
     pub iyagi_corner: bool,
 }
@@ -295,7 +298,7 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
         .ok_or_else(|| fail("variant", "missing [[variant]]".into()))?
     {
         let v = v.as_table().ok_or_else(|| fail("variant", "[[variant]] must be a table".into()))?;
-        known(v, &["id", "name", "cell", "draw", "stroke", "gap", "min_gap", "corner"])?;
+        known(v, &["id", "name", "cell", "draw", "stroke", "gap", "min_gap", "corner", "emoji"])?;
         let (cell, draw, stroke) = (pair(v, "cell")?, pair(v, "draw")?, pair(v, "stroke")?);
         let id = string(v, "id")?;
         let gap = v.get("gap").and_then(number).ok_or_else(|| fail("gap", "`gap` must be a number".into()))?;
@@ -319,6 +322,14 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
             Some(Some("iyagi")) => true,
             _ => return Err(fail("corner", "`corner` can only be \"iyagi\"".into())),
         };
+        let emoji = match v.get("emoji") {
+            None => None,
+            Some(value) => Some(
+                number(value)
+                    .filter(|&s| emoji::SIZES.contains(&s) && draw.0 == draw.1 && draw.0 % s == 0)
+                    .ok_or_else(|| fail("emoji", format!("variant `{id}`: `emoji` must be 7 or 14 and divide a square drawing area")))?,
+            ),
+        };
         variants.push(Variant {
             id,
             name: string(v, "name")?,
@@ -331,6 +342,7 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
                 min_gap,
             },
             iyagi_corner,
+            emoji,
         });
     }
     let name = string(&table, "name")?;

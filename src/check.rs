@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use crate::audit::audit;
+use crate::emoji::{self, Emoji};
 use crate::project::{self, Project};
 use crate::source::Diag;
 use crate::typeset::{typeset, Cache, Font};
@@ -12,18 +13,27 @@ pub struct Checked {
     pub diags: Vec<Diag>,
     /// present only when there is no error
     pub result: Option<(Project, Vec<Font>)>,
+    pub emoji: Emoji,
 }
 
 pub fn check_files(files: &project::Files, prefix: &str, cache: &Cache) -> Checked {
     let (project, mut diags) = project::load(files, prefix);
     let Some(project) = project else {
-        return Checked { diags, result: None };
+        return Checked {
+            diags,
+            result: None,
+            emoji: Emoji::default(),
+        };
     };
     let fonts = match typeset(&project, cache) {
         Ok(fonts) => fonts,
         Err(d) => {
             diags.push(d);
-            return Checked { diags, result: None };
+            return Checked {
+                diags,
+                result: None,
+                emoji: Emoji::default(),
+            };
         }
     };
     let mut used = HashSet::new();
@@ -59,15 +69,30 @@ pub fn check_files(files: &project::Files, prefix: &str, cache: &Cache) -> Check
     Checked {
         diags,
         result: ok.then_some((project, fonts)),
+        emoji: Emoji::default(),
     }
 }
 
 pub fn check_dir(dir: &Path, cache: &Cache) -> Checked {
     let prefix = format!("{}/", dir.display());
-    match project::read_dir(dir) {
-        Ok(files) => check_files(&files, &prefix, cache),
-        Err(d) => Checked { diags: vec![d], result: None },
+    let files = match project::read_dir(dir) {
+        Ok(files) => files,
+        Err(d) => {
+            return Checked {
+                diags: vec![d],
+                result: None,
+                emoji: Emoji::default(),
+            }
+        }
+    };
+    let mut checked = check_files(&files, &prefix, cache);
+    let (emoji, diags) = emoji::load(dir, &prefix);
+    if diags.iter().any(|d| !d.warning) {
+        checked.result = None;
     }
+    checked.diags.extend(diags);
+    checked.emoji = emoji;
+    checked
 }
 
 /// Groups of different syllables with identical pixels, largest first.
