@@ -33,11 +33,15 @@ const NEAR: u32 = 8;
 /// source hash, box width, box height, pen, neighbour, half of a pair
 type RenderKey = (u64, usize, usize, Pen, Neighbor, bool);
 
-/// Engine results survive reloads, so only edited sources are degraded again.
+/// source hashes of both halves, their names, box width, box height, pen, neighbour
+type PairKey = (u64, u64, (char, char), usize, usize, Pen, Neighbor);
+
+/// Engine results and joined pairs survive reloads, so only what edited sources reach is made again.
 #[derive(Default)]
 pub struct Cache {
     pub weights: Weights,
     made: Mutex<HashMap<RenderKey, Arc<Vec<Candidate>>>>,
+    joined: Mutex<HashMap<PairKey, Vec<Candidate>>>,
 }
 
 impl Cache {
@@ -130,6 +134,12 @@ fn source(project: &Project, jamo: char, form: Form) -> &Jamo {
     side.unwrap_or_else(|| &project.jamo[&jamo.to_string()])
 }
 
+struct Paid {
+    distinct: f64,
+    last_resort: f64,
+    cost: f64,
+}
+
 pub struct Pieces<'a> {
     project: &'a Project,
     variant: &'a Variant,
@@ -162,7 +172,7 @@ impl<'a> Pieces<'a> {
 
     fn candidates(&self, jamo: char, form: Form, w: usize, h: usize) -> Vec<Candidate> {
         match self.project.cluster.get(&jamo) {
-            Some(&parts) => self.cluster(parts, form, w, h),
+            Some(&parts) => self.joined(parts, form, w, h),
             None => self.single(jamo, form, w, h, false).as_ref().clone(),
         }
     }
@@ -195,9 +205,10 @@ impl<'a> Pieces<'a> {
                 list.sort_by(|a, b| a.cost.total_cmp(&b.cost));
                 list
             };
-            let cost = |list: &[Candidate]| list.first().map_or(UNFIT, |c| c.cost);
             let next = if engine::thick(self.variant.pen) {
-                let costs: Vec<f64> = lists.iter().map(|l| cost(&judged(&l.1))).collect();
+                // the cost `judged` would put first, without copying the list
+                let after = |c: &Candidate| self.paid(c, &taken).cost;
+                let costs: Vec<f64> = lists.iter().map(|l| l.1.iter().map(after).min_by(f64::total_cmp).unwrap_or(UNFIT)).collect();
                 (0..costs.len()).min_by(|&a, &b| costs[a].total_cmp(&costs[b])).expect("a jamo is left")
             } else {
                 0
@@ -212,6 +223,14 @@ impl<'a> Pieces<'a> {
 
     /// Adds what `c` pays for reading like one of the pictures `taken`.
     fn tell_apart(&self, c: &mut Candidate, taken: &[Bitmap]) {
+        let paid = self.paid(c, taken);
+        c.terms[DISTINCT] = paid.distinct;
+        c.terms[LAST_RESORT] += paid.last_resort;
+        c.cost = paid.cost;
+    }
+
+    /// What [`Pieces::tell_apart`] makes of `c`.
+    fn paid(&self, c: &Candidate, taken: &[Bitmap]) -> Paid {
         let pen = self.variant.pen;
         let weight = self.cache.weights.distinct;
         // fewer pixels than one dot of the pen is not a difference the eye finds
@@ -227,16 +246,32 @@ impl<'a> Pieces<'a> {
         } else {
             0.0
         };
-        c.terms[DISTINCT] = penalty + alike;
-        c.cost += penalty + alike;
+        let mut cost = c.cost + (penalty + alike);
         // also on top of an unreadable candidate, or crushed jamo collide for free
         // under a dot apart reads as the same letter too: dearer than thinning, yet not as
         // dear as the very same picture
+        let mut last_resort = 0.0;
         if penalty > 0.0 && engine::thick(pen) {
-            let add = engine::UNREADABLE * penalty / weight;
-            c.terms[LAST_RESORT] += add;
-            c.cost += add;
+            last_resort = engine::UNREADABLE * penalty / weight;
+            cost += last_resort;
         }
+        Paid {
+            distinct: penalty + alike,
+            last_resort,
+            cost,
+        }
+    }
+
+    /// [`Pieces::cluster`], made once for the strokes of its halves.
+    fn joined(&self, parts: (char, char), form: Form, w: usize, h: usize) -> Vec<Candidate> {
+        let hash = |jamo| self.hashes[&std::ptr::from_ref(source(self.project, jamo, form))];
+        let key = (hash(parts.0), hash(parts.1), parts, w, h, self.variant.pen, form.neighbor());
+        if let Some(found) = self.cache.joined.lock().unwrap().get(&key) {
+            return found.clone();
+        }
+        let made = self.cluster(parts, form, w, h);
+        self.cache.joined.lock().unwrap().insert(key, made.clone());
+        made
     }
 
     /// Two consonants side by side, trying every split of the width. When both face each other with
@@ -615,16 +650,21 @@ fn compose(pieces: &mut Pieces, onset: char, stages: [Option<char>; 3], frame: F
         parts.push((r, piece));
     }
     if variant.iyagi_corner {
-        for (x, y) in corners.0 {
-            if x >= 1 && (x < 2 || !bitmap.get(x - 2, y)) {
-                bitmap.set(x - 1, y);
-            }
-        }
-        for (x, y) in corners.1 {
-            bitmap.clear(x, y);
-        }
+        round_corners(&mut bitmap, &corners.0, &corners.1);
     }
     Ok(Composed { bitmap, parts })
+}
+
+/// The iyagi paint style: a pixel more left of each top-left corner, the bottom-left ones gone.
+fn round_corners(bitmap: &mut Bitmap, top_left: &[(usize, usize)], bottom_left: &[(usize, usize)]) {
+    for &(x, y) in top_left {
+        if x >= 1 && (x < 2 || !bitmap.get(x - 2, y)) {
+            bitmap.set(x - 1, y);
+        }
+    }
+    for &(x, y) in bottom_left {
+        bitmap.clear(x, y);
+    }
 }
 
 struct Composed {
@@ -753,6 +793,93 @@ fn shows_side_strokes(project: &Project, syllable: &Composed) -> bool {
         .all(|(r, p)| ticks::shortest(project, p.jamo, *r, &syllable.bitmap).is_none_or(|n| n >= ticks::LEAST))
 }
 
+/// What one coda or vowel part says in a box of one size, before any onset is composed.
+#[derive(Clone, Copy)]
+struct Shared {
+    unreadable: bool,
+    thinned: usize,
+    /// whether the side strokes of a vowel show with the piece alone in its box
+    shows: bool,
+    /// a corner in the box's second column: the paint style looks left of the box for it
+    edge: bool,
+}
+
+/// The coda and vowel of one cell, judged once for every box size: nearly all frames end here.
+struct Screen {
+    stages: [Option<char>; 3],
+    layout: Layout,
+    /// by stage and box size; the inner `None` rules the box out
+    seen: Vec<Option<Option<Shared>>>,
+}
+
+impl Screen {
+    fn new(project: &Project, variant: &Variant, stages: [Option<char>; 3]) -> Self {
+        Screen {
+            stages,
+            layout: Layout::new(project, variant, stages),
+            seen: vec![None; 3 * (variant.draw.0 + 1) * (variant.draw.1 + 1)],
+        }
+    }
+
+    /// Whether the frame is unreadable in some part and how many strokes its coda and vowel thin,
+    /// or `None` if they already rule it out, whatever the syllables around: a part has no room or
+    /// hides a stroke, or a side stroke does not show. Every onset shares these parts, so
+    /// [`may_replace`] would refuse such a frame too.
+    fn judge(&mut self, pieces: &mut Pieces, frame: Frame) -> Option<(bool, usize)> {
+        let (project, variant) = (pieces.project, pieces.variant);
+        let (placed, onset_box) = boxes(variant, &self.layout, frame)?;
+        let across = variant.draw.0 + 1;
+        let area = across * (variant.draw.1 + 1);
+        let (mut unreadable, mut thinned) = (false, 0);
+        for (i, (jamo, r)) in self.stages.into_iter().zip(placed).enumerate() {
+            let (Some(jamo), Some(r)) = (jamo, r) else { continue };
+            let shared = (*self.seen[i * area + r.h * across + r.w].get_or_insert_with(|| {
+                let form = if i == 0 { Form::Coda } else { Form::Vowel };
+                Shared::of(project, variant, pieces.get(jamo, form, r.w, r.h), r)
+            }))?;
+            // the box of a vowel holds that vowel's ink only, so its strokes can be judged alone,
+            // unless the paint style could differ there: a part right of it can grow a pixel into
+            // the box, and `edge` looks left of it
+            if !shared.shows && !(shared.edge && r.x >= 1) {
+                let near = |o: Rect| o.x <= r.x + r.w && r.x < o.x + o.w && o.y < r.y + r.h && r.y < o.y + o.h;
+                let others = placed.iter().enumerate().filter(|&(k, _)| k != i).filter_map(|(_, o)| *o);
+                if !others.chain([onset_box]).any(near) {
+                    return None;
+                }
+            }
+            unreadable |= shared.unreadable;
+            thinned += shared.thinned;
+        }
+        Some((unreadable, thinned))
+    }
+}
+
+impl Shared {
+    /// `None` if the piece has no room or hides a stroke. Nothing here depends on where `r` is.
+    fn of(project: &Project, variant: &Variant, piece: Arc<Piece>, r: Rect) -> Option<Shared> {
+        let bitmap = piece.bitmap()?;
+        if piece.replaced.is_none() && piece.candidates[0].invisible > 0 {
+            return None;
+        }
+        let corners = piece.replaced.is_none().then(|| &piece.candidates[0]);
+        let mut own = Bitmap::new(variant.draw.0, variant.draw.1);
+        own.blit(bitmap, r.x, r.y);
+        if let Some(best) = corners.filter(|_| variant.iyagi_corner) {
+            let at = |list: &[(usize, usize)]| list.iter().map(|p| (p.0 + r.x, p.1 + r.y)).collect::<Vec<_>>();
+            round_corners(&mut own, &at(&best.top_left), &at(&best.bottom_left));
+        }
+        let shows = piece.form != Form::Vowel || ticks::shortest(project, piece.jamo, r, &own).is_none_or(|n| n >= ticks::LEAST);
+        let edge = variant.iyagi_corner && corners.is_some_and(|best| best.top_left.iter().any(|p| p.0 == 1));
+        let part = [(r, piece)];
+        Some(Shared {
+            unreadable: audit::unreadable(&part),
+            thinned: audit::thin_strokes(&part),
+            shows,
+            edge,
+        })
+    }
+}
+
 /// The syllables of all 19 onsets in one frame, `None` if a part has no room.
 fn syllables_of(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame) -> Option<Vec<Composed>> {
     ONSETS.iter().map(|&onset| compose(pieces, onset, stages, frame).ok()).collect()
@@ -768,29 +895,37 @@ fn contacts(project: &Project, syllable: &Composed) -> [u32; 6] {
         Form::Vowel => 2,
         Form::Coda => 3,
     };
-    let bitmap = &syllable.bitmap;
-    let (width, height) = (bitmap.width, bitmap.height());
-    let holding = |x: usize, y: usize| {
-        let found = syllable.parts.iter().find(|(r, _)| (r.x..r.x + r.w).contains(&x) && (r.y..r.y + r.h).contains(&y));
-        found.map(|(_, p)| role(p))
-    };
-    let owners: Vec<Option<usize>> = (0..width * height)
-        .map(|at| (at % width, at / width))
-        .map(|(x, y)| bitmap.get(x, y).then(|| holding(x, y).or_else(|| holding(x + 1, y)).expect("ink comes from a part")))
-        .collect();
-    let mut met = [0; 6];
-    for (at, &owner) in owners.iter().enumerate() {
-        let right = (at % width + 1 < width).then(|| owners[at + 1]);
-        let below = owners.get(at + width).copied();
-        for other in [right, below].into_iter().flatten().flatten() {
-            if let Some(owner) = owner.filter(|&o| o != other) {
-                let (a, b) = (owner.min(other), owner.max(other));
-                // (0,1) (0,2) (0,3) (1,2) (1,3) (2,3)
-                met[[0, 2, 3][a] + b - 1] += 1;
+    let rows = &syllable.bitmap.rows;
+    // the ink of each role, a row at a time: a pixel belongs to the first part whose box holds it,
+    // one outside every box to the first part holding the pixel to its right
+    let mut ink = vec![[0u32; 4]; rows.len()];
+    let mut left = rows.clone();
+    for shift in [0, 1] {
+        for (r, p) in &syllable.parts {
+            let role = role(p);
+            for y in r.y..r.y + r.h {
+                let mine = left[y] & (columns(r) >> shift);
+                ink[y][role] |= mine;
+                left[y] &= !mine;
             }
         }
     }
+    assert!(left.iter().all(|&row| row == 0), "ink comes from a part");
+    let mut met = [0; 6];
+    // (0,1) (0,2) (0,3) (1,2) (1,3) (2,3)
+    for (pair, (a, b)) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)].into_iter().enumerate() {
+        for (y, row) in ink.iter().enumerate() {
+            let beside = (row[a] & row[b] >> 1).count_ones() + (row[b] & row[a] >> 1).count_ones();
+            let under = ink.get(y + 1).map_or(0, |next| (row[a] & next[b]).count_ones() + (row[b] & next[a]).count_ones());
+            met[pair] += beside + under;
+        }
+    }
     met
+}
+
+/// The columns of a box, as the bits of a bitmap row.
+fn columns(r: &Rect) -> u32 {
+    (((1u64 << r.w) - 1) << r.x) as u32
 }
 
 /// How well the syllables of one frame read, against which another frame for them is held.
@@ -831,14 +966,14 @@ impl Standing {
 
 /// Whether a frame may replace the one `before` stands for, whose side strokes do not all show:
 /// they show in it, it draws every syllable, hides no stroke, fills no part of several strokes and
-/// repeats no picture, neither among its own nor of the `others`. Against `before`, no syllable
+/// repeats no picture, neither among its own nor of those `taken` elsewhere. Against `before`, no syllable
 /// turns unreadable or closed or has more strokes drawn thinner than the pen, no two parts meet
 /// along more edges, no more onsets look alike and none closer than the closest did, up to `NEAR`,
 /// and there are no more look-alikes among the `neighbors`.
 ///
 /// Nearly every frame fails, so this stops at the first syllable that does, cheapest checks first;
 /// the counts only grow with each syllable, so stopping there changes no answer.
-fn may_replace(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame, others: &HashSet<&[u32]>, neighbors: &[Vec<&Bitmap>], before: &Standing) -> bool {
+fn may_replace(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame, taken: &dyn Fn(&[u32]) -> bool, neighbors: &[Vec<&Bitmap>], before: &Standing) -> bool {
     let project = pieces.project;
     let mut syllables: Vec<Composed> = Vec::with_capacity(ONSETS.len());
     let (mut alike, mut alike_elsewhere) = (0, 0);
@@ -855,14 +990,16 @@ fn may_replace(pieces: &mut Pieces, stages: [Option<char>; 3], frame: Frame, oth
             alike += usize::from(pixels <= NEAR);
         }
         alike_elsewhere += neighbors[i].iter().filter(|other| apart(&c.bitmap, other) <= NEAR).count();
-        if alike > before.alike || alike_elsewhere > before.alike_elsewhere || others.contains(c.bitmap.rows.as_slice()) {
+        if alike > before.alike || alike_elsewhere > before.alike_elsewhere || taken(&c.bitmap.rows) {
             return false;
         }
         let lost = c.parts.iter().any(|(_, p)| p.replaced.is_none() && p.candidates[0].invisible > 0);
         let solid = c.parts.iter().any(|(r, p)| {
-            let halves = project.cluster.get(&p.jamo).map_or(vec![p.jamo], |h| vec![h.0, h.1]);
-            let strokes: usize = halves.iter().map(|j| project.jamo[&j.to_string()].shape.strokes.len()).sum();
-            strokes > 1 && (r.y..r.y + r.h).all(|y| (r.x..r.x + r.w).all(|x| c.bitmap.get(x, y)))
+            let full = (r.y..r.y + r.h).all(|y| c.bitmap.rows[y] & columns(r) == columns(r));
+            full && {
+                let halves = project.cluster.get(&p.jamo).map_or(vec![p.jamo], |h| vec![h.0, h.1]);
+                halves.iter().map(|j| project.jamo[&j.to_string()].shape.strokes.len()).sum::<usize>() > 1
+            }
         });
         if lost || solid || !shows_side_strokes(project, &c) {
             return false;
@@ -987,15 +1124,18 @@ pub fn syllables() -> impl Iterator<Item = char> {
 /// coda order, each held against the frames accepted before it: the look-alikes across two cells
 /// cannot be counted in one alone, and never grow this way.
 fn show_side_strokes(pieces: &mut Pieces, keys: &[Key], drawn: &mut HashMap<VowelCoda, Row>, chosen: &mut Chosen) {
+    // how many syllables of all cells show each picture
+    let mut pictures: HashMap<Vec<u32>, usize> = HashMap::new();
+    for bitmap in drawn.values().flatten().flatten() {
+        *pictures.entry(bitmap.rows.clone()).or_default() += 1;
+    }
     for (key, stages, ranked) in keys {
         if side_strokes_show(pieces, *stages, chosen[key].frame) {
             continue;
         }
-        let others: HashSet<&[u32]> = drawn
-            .iter()
-            .filter(|(k, _)| *k != key)
-            .flat_map(|(_, row)| row.iter().flatten().map(|b| b.rows.as_slice()))
-            .collect();
+        // shown by a cell other than this one
+        let own = &drawn[key];
+        let taken = |rows: &[u32]| pictures.get(rows).is_some_and(|&all| all > own.iter().flatten().filter(|b| b.rows == rows).count());
         let (vowel, coda) = *key;
         let neighbors: Vec<Vec<&Bitmap>> = (0..ONSETS.len())
             .map(|i| {
@@ -1005,13 +1145,35 @@ fn show_side_strokes(pieces: &mut Pieces, keys: &[Key], drawn: &mut HashMap<Vowe
                     .collect()
             })
             .collect();
-        let first = syllables_of(pieces, *stages, chosen[key].frame).expect("a chosen frame draws every syllable");
-        let before = Standing::of(pieces.project, &first, &neighbors);
-        let admit = |pieces: &mut Pieces, frame| may_replace(pieces, *stages, frame, &others, &neighbors, &before);
+        // made when a frame first gets past its shared parts
+        let mut before = None;
+        let mut screen = Screen::new(pieces.project, pieces.variant, *stages);
+        let admit = |pieces: &mut Pieces, frame| {
+            let Some((unreadable, thinned)) = screen.judge(pieces, frame) else { return false };
+            let before: &Standing = before.get_or_insert_with(|| {
+                let first = syllables_of(pieces, *stages, chosen[key].frame).expect("a chosen frame draws every syllable");
+                Standing::of(pieces.project, &first, &neighbors)
+            });
+            // no syllable of the frame can be better than what its shared parts are
+            if unreadable && before.unreadable.contains(&false) {
+                return false;
+            }
+            if before.thinned.iter().any(|&then| thinned > then) {
+                return false;
+            }
+            may_replace(pieces, *stages, frame, &taken, &neighbors, before)
+        };
         let Some((frame, penalty, total)) = told_apart(pieces, *key, *stages, ranked, (drawn, chosen), admit) else {
             continue;
         };
-        drawn.insert(*key, row(pieces, *stages, frame));
+        let new = row(pieces, *stages, frame);
+        for bitmap in drawn[key].iter().flatten() {
+            *pictures.get_mut(&bitmap.rows).expect("counted") -= 1;
+        }
+        for bitmap in new.iter().flatten() {
+            *pictures.entry(bitmap.rows.clone()).or_default() += 1;
+        }
+        drawn.insert(*key, new);
         let rest = ranked.iter().filter(|r| r.0 != frame).take(4).map(|r| (r.0, r.2)).collect();
         chosen.insert(
             *key,
