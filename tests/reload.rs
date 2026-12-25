@@ -82,6 +82,8 @@ fn a_reloaded_review_shows_what_a_new_one_would() {
         ("vowel/ㅏ.stroke", "M0 8 H16", "M0 7 H16"),
         // an onset and a coda, alone and in ㄵ and ㄶ
         ("consonant/ㄴ.stroke", "V16 H16", "V16 H16 V8"),
+        // the second half of ㄳ, ㄽ and ㅄ
+        ("consonant/ㅅ.stroke", "L16 16", "L16 12"),
         ("overrides/tieut.yaff", "    @@@@@@..\n    @@@@@@@.\n", "    @@@@@@..\n    @@@@@@..\n"),
         ("bitkodi.toml", "gap = 2\nmin_gap = 1", "gap = 1\nmin_gap = 1"),
     ];
