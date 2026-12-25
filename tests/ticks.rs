@@ -30,11 +30,11 @@ fn the_side_strokes_of_neo_gom_and_gyom_are_two_pixels_long() {
     let fonts = load();
     // ㅓ reaches past its stem, two pixels wide
     let (columns, _) = inked(&fonts, "8x2", '너');
-    assert!(columns >= 2 + 2, "너: {} past the stem", columns - 2);
+    assert!(columns >= 4, "너: {} past the stem", columns - 2);
     // ㅗ and ㅛ rise above their bar, one pixel high
     for ch in ['곪', '굨'] {
         let (_, rows) = inked(&fonts, "16", ch);
-        assert!(rows >= 1 + 2, "{ch}: {} rows above the bar", rows - 1);
+        assert!(rows >= 3, "{ch}: {} rows above the bar", rows - 1);
     }
 }
 
