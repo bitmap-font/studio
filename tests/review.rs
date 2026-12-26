@@ -603,12 +603,8 @@ fn a_base_older_than_the_ascii_still_compares_the_syllables() {
     let review = Review::open(&temp.0, "HEAD").unwrap();
     let get = |target: &str| review.get(target).unwrap();
 
-    let state = get("/api/state");
-    assert_eq!((&state["baseAscii"], &state["changedTotal"]), (&false.into(), &0.into()));
-    let text = get("/api/text?v=8&t=%EA%B0%80a");
-    let (syllable, a) = (&text["glyphs"][0], &text["glyphs"][1]);
-    assert!(syllable["before"].is_array() && syllable["before"] == syllable["after"]);
-    assert!(a["before"].is_null() && a["after"].is_array(), "{a}");
+    assert_eq!(get("/api/list?v=8")["baseAscii"], false);
+    assert_eq!(get("/api/list?v=8&view=changed")["total"], 0);
     let ascii = get("/api/ascii?v=8");
     for (list, length) in [("characters", 95), ("ligatures", 21)] {
         let list = ascii["half"][list].as_array().unwrap();
@@ -620,7 +616,7 @@ fn a_base_older_than_the_ascii_still_compares_the_syllables() {
     std::fs::remove_dir_all(temp.0.join("latin")).unwrap();
     let broken = Review::open(&temp.0, "HEAD").unwrap();
     let get = |target: &str| broken.get(target).unwrap();
-    assert!(get("/api/state")["diags"].to_string().contains("missing: every variant draws ASCII"));
+    assert!(get("/api/list")["diags"].to_string().contains("missing: every variant draws ASCII"));
     assert_eq!(get("/api/text?v=8&t=%EA%B0%80a")["line"], get("/api/text?v=8&t=%EA%B0%80")["line"]);
     let characters = get("/api/ascii?v=8")["half"]["characters"].clone();
     assert!(characters.as_array().unwrap().iter().all(|c| c["before"].is_null() && c["after"].is_null()));
@@ -630,10 +626,10 @@ fn a_base_older_than_the_ascii_still_compares_the_syllables() {
 fn ascii_missing_from_the_working_copy_or_half_missing_from_the_base_is_refused() {
     let temp = committed_project();
     let review = Review::open(&temp.0, "HEAD").unwrap();
-    assert_eq!(review.get("/api/state").unwrap()["baseAscii"], true);
+    assert_eq!(review.get("/api/list").unwrap()["baseAscii"], true);
     std::fs::remove_dir_all(temp.0.join("latin")).unwrap();
     review.reload();
-    let diags = review.get("/api/state").unwrap()["diags"].to_string();
+    let diags = review.get("/api/list").unwrap()["diags"].to_string();
     assert!(diags.contains("missing: every variant draws ASCII"), "{diags}");
     let out = temp.0.join("out");
     for args in [&["check"][..], &["build", "--out", out.to_str().unwrap()]] {

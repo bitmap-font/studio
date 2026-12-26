@@ -218,19 +218,6 @@ fn ascii(font: &Font, base: &Font, half: bool) -> Value {
     json!({"characters": latin::characters().map(|c| character(font, base, half, c)).collect::<Vec<_>>(), "ligatures": ligatures})
 }
 
-/// A line of syllables and ASCII mixed, in one width, and each of its characters before and after.
-fn mixed(font: &Font, base: &Font, half: bool, text: &str) -> Value {
-    let glyphs: Vec<Value> = text
-        .chars()
-        .map(|c| match index(c) {
-            Some(i) => json!({"c": c.to_string(), "score": font.glyphs[i].score, "before": rows(&base.glyphs[i].bitmap), "after": rows(&font.glyphs[i].bitmap)}),
-            None if (' '..='~').contains(&c) => character(font, base, half, c),
-            None => json!({"c": c.to_string()}),
-        })
-        .collect();
-    json!({"glyphs": glyphs, "line": hashes(latin::line(font, half, text))})
-}
-
 /// Why a candidate lost: the penalties it pays more of than the winner.
 fn reason(winner: &[f64], loser: &[f64]) -> String {
     let worse: Vec<String> = TERMS
@@ -461,13 +448,9 @@ fn api(state: &State, path: &str, query: &HashMap<String, String>) -> Option<Val
         "/api/text" => {
             let half = query.get("w").is_none_or(|w| w != "proportional");
             let text: String = query.get("t")?.chars().take(500).collect();
-            mixed(font, base, half, &text)
+            json!({"line": hashes(latin::line(font, half, &text))})
         }
         "/api/ascii" => json!({"half": ascii(font, base, true), "proportional": ascii(font, base, false)}),
-        "/api/state" => json!({
-            "variants": fonts.iter().map(|f| f.variant.id.clone()).collect::<Vec<_>>(),
-            "changedTotal": (0..font.glyphs.len()).filter(|&i| state.changed(font, i)).count(),
-        }),
         "/api/emoji" => json!({"emoji": emoji_json(&state.emoji, fonts)}),
         _ => return None,
     };
