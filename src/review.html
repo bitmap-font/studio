@@ -784,6 +784,8 @@ function mark(as, why = "") {
 }
 
 function undo() {
+  // no syllable is on screen in these views, so none may change
+  if (["emoji", "ascii"].includes(view) && !finding()) return;
   // what is still on its way out can be taken back as well
   if (undoable || busy) post("/api/undo", {}, (c) => { if (c !== selected) closeWhy(); selected = c; });
 }
