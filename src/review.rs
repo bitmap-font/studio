@@ -500,7 +500,7 @@ fn post(server: &Server, target: &str) -> Result<Value, Refusal> {
     let c = match path {
         "/api/mark" => mark(&mut state, &server.dir, &query)?,
         "/api/draw" => draw(&mut state, &server.dir, &query)?,
-        "/api/undo" => undo(&mut state, &server.dir)?,
+        "/api/undo" => undo(&mut state, &server.dir, &query)?,
         _ => return Err(("404 Not Found", "not found".into())),
     };
     let version = state.version;
@@ -612,12 +612,16 @@ fn draw(state: &mut State, dir: &Path, query: &HashMap<String, String>) -> Resul
     Ok(c)
 }
 
-/// Takes back the last step, unless the file has since said something else of that syllable.
-fn undo(state: &mut State, dir: &Path) -> Result<char, Refusal> {
+/// Takes back the last step, unless the file has since said something else of that syllable. With `c`, only
+/// a step on that syllable: the page that shows no other may not have heard of the latest one.
+fn undo(state: &mut State, dir: &Path, query: &HashMap<String, String>) -> Result<char, Refusal> {
     let Some(step) = state.steps.last().cloned() else {
         return Err(("409 Conflict", "되돌릴 것이 없습니다".into()));
     };
     let c = step.of().0;
+    if query.get("c").is_some_and(|only| only.chars().ne([c])) {
+        return Err(("409 Conflict", format!("{c}: 마지막 표시나 그림이 화면에 없는 글자의 것이라 되돌리지 않았습니다")));
+    }
     let moved_on = |state: &mut State, what: &str| {
         state.steps.pop();
         Err(("409 Conflict", format!("{c}: 그 뒤에 {what} 따로 바뀌어 되돌리지 않았습니다")))
