@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod check;
 pub mod color;
+pub mod drawn;
 pub mod emoji;
 pub mod engine;
 pub mod overrides;
@@ -11,3 +12,4 @@ pub mod source;
 pub mod ticks;
 pub mod ttf;
 pub mod typeset;
+pub mod verified;

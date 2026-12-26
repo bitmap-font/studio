@@ -37,31 +37,33 @@ fn committed(from: &Path) -> Temp {
 /// parts of one syllable, with their candidates. `dir` is left out of the file names, so that
 /// copies in different places compare.
 fn shown(review: &Review, dir: &Path) -> Vec<(String, Value)> {
-    let dir = format!("{}/", dir.canonicalize().unwrap().display());
+    // as JSON writes it, which doubles the backslashes of a Windows path
+    let dir = Value::from(format!("{}/", dir.canonicalize().unwrap().display())).to_string();
+    let dir = dir.trim_matches('"').to_string();
     let get = |target: String| {
         let mut out = review.get(&target).unwrap_or_else(|| panic!("no answer to {target}"));
         assert!(out["diags"].as_array().unwrap().iter().all(|d| d["warning"] == true), "{}", out["diags"]);
         let fields = out.as_object_mut().unwrap();
         fields.remove("version");
         fields.remove("rebuildMs");
-        fields.remove("before");
         serde_json::from_str::<Value>(&out.to_string().replace(&dir, "")).unwrap()
     };
     let syllables: Vec<char> = ('가'..='힣').collect();
     let mut all = Vec::new();
-    for v in ["8", "8x2", "16"] {
-        for chunk in syllables.chunks(500) {
-            let mut out = get(format!("/api/text?v={v}&t={}", chunk.iter().collect::<String>()));
-            for glyph in out["glyphs"].as_array_mut().unwrap() {
-                let c = glyph["c"].as_str().unwrap().to_string();
-                all.push((format!("{v} {c} bitmap"), glyph["after"].take()));
-            }
-        }
-        for c in &syllables[..588] {
-            all.push((format!("{v} {c} frame and parts"), get(format!("/api/glyph?v={v}&c={c}"))));
+    for chunk in syllables.chunks(500) {
+        // the last line is the text asked for, after the sentences of `c`
+        let mut out = get(format!("/api/text?c=가&t={}", chunk.iter().collect::<String>()));
+        for glyph in out["lines"].as_array_mut().unwrap().last_mut().unwrap().as_array_mut().unwrap() {
+            let c = glyph["c"].as_str().unwrap().to_string();
+            let pictures = glyph["pictures"].take();
+            assert_eq!(pictures.as_array().unwrap().len(), 3);
+            all.push((format!("{c} bitmaps"), pictures));
         }
     }
-    assert_eq!(all.len(), 3 * (11172 + 588));
+    for c in &syllables[..588] {
+        all.push((format!("{c} frame and parts"), get(format!("/api/glyph?c={c}"))));
+    }
+    assert_eq!(all.len(), 11172 + 588);
     all
 }
 
@@ -73,7 +75,9 @@ fn first_difference(a: &[(String, Value)], b: &[(String, Value)]) -> Option<Stri
 fn a_reloaded_review_shows_what_a_new_one_would() {
     let mut start = Temp::new("reload-start");
     copy_project(&start.0);
-    std::fs::copy(source_project().join("overrides/tieut.yaff"), start.0.join("overrides/tieut.yaff")).unwrap();
+    for name in ["overrides/tieut.yaff", "overrides/8.yaff"] {
+        std::fs::copy(source_project().join(name), start.0.join(name)).unwrap();
+    }
     start = committed(&start.0);
     let review = Review::open(&start.0, "HEAD").unwrap();
     let original = shown(&review, &start.0);
@@ -85,13 +89,16 @@ fn a_reloaded_review_shows_what_a_new_one_would() {
         // the second half of ㄳ, ㄽ and ㅄ
         ("consonant/ㅅ.stroke", "L16 16", "L16 12"),
         ("overrides/tieut.yaff", "    @@@@@@..\n    @@@@@@@.\n", "    @@@@@@..\n    @@@@@@..\n"),
+        // a piece that asks for its neighbours
+        ("overrides/8.yaff", "ㄴ.coda.6x2+ㅐㅒㅔㅖ@8:\n    @.....\n", "ㄴ.coda.6x2+ㅐㅒㅔㅖ@8:\n    @....@\n"),
         ("bitkodi.toml", "gap = 2\nmin_gap = 1", "gap = 1\nmin_gap = 1"),
     ];
     let mut previous = original.clone();
     let mut restore = Vec::new();
     for (file, old, new) in edits {
         let path = start.0.join(file);
-        let text = std::fs::read_to_string(&path).unwrap();
+        // a checkout on Windows may end its lines with CRLF
+        let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         assert!(text.contains(old), "{file} has no {old:?}");
         std::fs::write(&path, text.replacen(old, new, 1)).unwrap();
         restore.push((path, text));

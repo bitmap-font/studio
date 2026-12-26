@@ -27,8 +27,13 @@ pub struct Variant {
     pub pen: Pen,
     /// which emoji pictures it draws, by their side length; scaled up to the drawing area
     pub emoji: Option<usize>,
-    /// protrude the top-left corner and clip the bottom-left one
-    pub iyagi_corner: bool,
+    /// strokes get a beak: a pixel out to the left of a top-left corner, and the bottom-left one clipped
+    pub beak: bool,
+    /// a coda beside a vertical vowel keeps the margin on its right that it has on its left; a
+    /// cluster, which needs the room, gives up the left one instead
+    pub centered_coda: bool,
+    /// height and gap above, by coda, that every frame beside a vertical vowel uses
+    pub coda_rows: BTreeMap<char, (usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -106,9 +111,11 @@ pub fn read_git(dir: &Path, rev: &str) -> Result<Files, Diag> {
             files.insert(path.to_string(), git(dir, &["show", &format!("{rev}:./{path}")])?);
         }
     }
-    if !files.contains_key("bitkodi.toml") {
+    let Some(manifest) = files.get_mut("bitkodi.toml") else {
         return Err(Diag::error(&dir.display().to_string(), 1, format!("no font project at {rev}")));
-    }
+    };
+    // what `beak` was called in older commits, which stay as they are
+    *manifest = manifest.replace("corner = \"iyagi\"", "beak = true");
     Ok(files)
 }
 
@@ -298,7 +305,10 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
         .ok_or_else(|| fail("variant", "missing [[variant]]".into()))?
     {
         let v = v.as_table().ok_or_else(|| fail("variant", "[[variant]] must be a table".into()))?;
-        known(v, &["id", "name", "cell", "draw", "stroke", "gap", "min_gap", "corner", "emoji"])?;
+        known(
+            v,
+            &["id", "name", "cell", "draw", "stroke", "gap", "min_gap", "beak", "centered_coda", "coda_rows", "emoji"],
+        )?;
         let (cell, draw, stroke) = (pair(v, "cell")?, pair(v, "draw")?, pair(v, "stroke")?);
         let id = string(v, "id")?;
         let gap = v.get("gap").and_then(number).ok_or_else(|| fail("gap", "`gap` must be a number".into()))?;
@@ -317,10 +327,10 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
         if cell.0 > 32 || cell.1 > 32 || draw.0 < 4 * stroke.0 || draw.1 < 4 * stroke.1 || stroke.0 == 0 || stroke.1 == 0 || min_gap > gap {
             return Err(fail(&at, format!("variant `{id}`: unusable grid, stroke or gap")));
         }
-        let iyagi_corner = match v.get("corner").map(|c| c.as_str()) {
-            None => false,
-            Some(Some("iyagi")) => true,
-            _ => return Err(fail("corner", "`corner` can only be \"iyagi\"".into())),
+        let flag = |k: &str| match v.get(k).map(|s| s.as_bool()) {
+            None => Ok(false),
+            Some(Some(on)) => Ok(on),
+            Some(None) => Err(fail(k, format!("`{k}` must be true or false"))),
         };
         let emoji = match v.get("emoji") {
             None => None,
@@ -330,6 +340,24 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
                     .ok_or_else(|| fail("emoji", format!("variant `{id}`: `emoji` must be 7 or 14 and divide a square drawing area")))?,
             ),
         };
+        let mut coda_rows = BTreeMap::new();
+        if let Some(rows) = v.get("coda_rows") {
+            let rows = rows.as_table().ok_or_else(|| fail("coda_rows", "`coda_rows` must be a table".into()))?;
+            // the recipes name the same jamo higher up, so look from this variant's table on
+            let table = text.find(&at).and_then(|i| Some(i + text[i..].find("coda_rows")?)).unwrap_or(0);
+            let above_table = text[..table].matches('\n').count();
+            let fail = |name: &str, m: String| Diag::error(file, above_table + manifest_line(&text[table..], name), m);
+            for name in rows.keys() {
+                let coda = one(name)
+                    .filter(|c| CODAS.contains(c))
+                    .ok_or_else(|| fail(name, format!("`{name}` is not a final consonant")))?;
+                let (height, above) = pair(rows, name).map_err(|d| fail(name, d.message))?;
+                if height < stroke.1 || above < min_gap || above > gap || height + above + stroke.1 > draw.1 {
+                    return Err(fail(name, format!("`{name}` must be [height, gap above] that fit variant `{id}`")));
+                }
+                coda_rows.insert(coda, (height, above));
+            }
+        }
         variants.push(Variant {
             id,
             name: string(v, "name")?,
@@ -341,7 +369,9 @@ fn parse_manifest(file: &str, text: &str) -> Result<Project, Diag> {
                 gap,
                 min_gap,
             },
-            iyagi_corner,
+            beak: flag("beak")?,
+            centered_coda: flag("centered_coda")?,
+            coda_rows,
             emoji,
         });
     }

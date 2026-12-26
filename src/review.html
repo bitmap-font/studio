@@ -1,42 +1,188 @@
 <!doctype html>
 <html lang="ko">
 <meta charset="utf-8">
-<title>Bitkodi review</title>
+<meta name="viewport" content="width=device-width">
+<title>Bitkodi 검수</title>
 <style>
-  body { font: 14px system-ui, sans-serif; margin: 0; display: grid; grid-template-columns: 1fr 460px; height: 100vh; }
-  main, aside { overflow: auto; padding: 12px; }
-  aside { border-left: 1px solid #ccc; }
-  header > * { margin-right: 8px; }
-  #errors { background: #fee; color: #900; padding: 8px; white-space: pre-wrap; font-family: monospace; }
+  [hidden] { display: none !important; }
+  body { font: 14px system-ui, sans-serif; color: #111; background: #fff; margin: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(480px, 46%); height: 100vh; }
+  main, aside { box-sizing: border-box; min-height: 0; padding: 12px; }
+  /* only the list scrolls, so that moving between glyphs never hides the controls */
+  main { display: flex; flex-direction: column; gap: 8px; }
+  /* a scrollbar that comes and goes would resize the grid in the middle of drawing */
+  aside { overflow: auto; scrollbar-gutter: stable; border-left: 1px solid #ccc; }
+  button, input, select { font: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+  .toggle, #actions button { border: 1px solid #999; background: #fff; color: #111; padding: 6px 10px; }
+  .toggle[aria-pressed=true] { background: #06c; border-color: #06c; color: #fff; }
+  .set { display: flex; flex-wrap: wrap; }
+  .set .toggle + .toggle { margin-left: -1px; }
+  #find { width: 11em; }
+  #errors { background: #fee; color: #900; padding: 8px; white-space: pre-wrap; font-family: monospace; flex: none; max-height: 30%; overflow: auto; }
   #errors:empty { display: none; }
-  .grid { display: flex; flex-wrap: wrap; gap: 10px; }
-  .cell { border: 1px solid #ddd; padding: 4px; cursor: pointer; text-align: center; font: inherit; background: none; }
+  #problem { color: #b00; }
+  #status { color: #555; }
+  #list { position: relative; display: flex; flex-wrap: wrap; align-content: flex-start; gap: 6px; flex: 1; min-height: 0; overflow: auto; padding: 4px; }
+  .cell { border: 1px solid #ddd; padding: 8px; text-align: center; background: #fff; color: #111; }
+  .cell div { max-width: 96px; margin: 4px auto 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cell.changed { border-color: #c60; }
-  canvas { image-rendering: pixelated; margin: 0 3px; vertical-align: top; }
-  pre { line-height: 1; margin: 4px 0; }
+  .cell.verified { background: #e8f6ea; }
+  .cell.fix { background: #fde7e4; }
+  .cell.stale { background: #fff1d6; }
+  .cell.selected { outline: 3px solid #06c; }
+  canvas { vertical-align: top; image-rendering: pixelated; }
+  .paper { cursor: crosshair; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .hint { color: #555; }
+  .added, .removed { display: inline-block; width: 12px; height: 12px; vertical-align: -1px; }
+  .added { background: #06c; }
+  .removed { background: radial-gradient(circle, #b00 30%, #f6b8ae 34%); }
+  h2 { margin: 0; font-size: 22px; display: inline; }
+  h3 { margin: 14px 0 4px; font-size: 14px; }
+  #state { margin-left: 8px; overflow-wrap: anywhere; }
+  .variants { display: flex; flex-wrap: wrap; gap: 12px; margin: 8px 0; }
+  figure { margin: 0; }
+  figcaption { color: #555; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin-top: 4px; }
+  figcaption button { border: 1px solid #999; background: #fff; color: #111; padding: 2px 8px; }
+  /* the button keeps its place, so that a first stroke does not move the grid under the pointer */
+  figcaption button:disabled { visibility: hidden; }
+  figcaption .target { color: #06c; font-weight: bold; }
+  #actions { margin: 10px 0; }
+  #actions button { font-size: 16px; padding: 8px 14px; }
+  #actions button:disabled { color: #999; border-color: #ddd; }
+  #verify[aria-pressed=true] { background: #d3efd8; }
+  #fix[aria-pressed=true] { background: #fbd3cd; }
+  #why { display: flex; gap: 6px; margin: 8px 0; }
+  #reason { flex: 1; min-width: 0; padding: 6px; }
+  .sample { margin: 6px 0; }
+  .kin { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0; }
+  .kin > span { width: 3em; color: #555; }
+  .kin button { border: 1px solid #ddd; background: #fff; color: #111; padding: 4px; }
+  .kin button[aria-current=true] { border-color: #06c; }
+  #others { align-items: flex-end; gap: 8px; }
+  #others > span { align-self: center; }
+  #others figcaption { font-size: 12px; }
+  #own { width: 100%; box-sizing: border-box; }
+  .sample canvas { display: block; margin: 4px 0; }
   .emoji { border: 1px solid #ddd; padding: 4px; text-align: center; }
   .emoji figure { display: inline-block; margin: 0 4px; vertical-align: top; }
+  .emoji canvas { margin: 0 3px; }
   .lost { color: #666; border-top: 1px dotted #ccc; }
-  h3 { margin-bottom: 4px; }
-  .same { word-break: break-all; }
+  .part { overflow-wrap: anywhere; }
+  .part canvas { margin: 2px 4px 2px 0; }
+  /* a narrow window, such as a preview panel: the glyph above, the list below */
+  @media (max-width: 900px) {
+    body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 11fr) minmax(0, 9fr); }
+    aside { order: -1; border-left: 0; border-bottom: 1px solid #ccc; }
+  }
 </style>
 <main>
-  <header>
-    <label>갈래 <select id="variant"></select></label>
-    <label><input type="radio" name="view" value="changed" checked> 바뀐 음절</label>
-    <label><input type="radio" name="view" value="low"> 점수 낮은 순</label>
-    <label><input type="radio" name="view" value="text"> 문장</label>
-    <label><input type="radio" name="view" value="emoji"> 이모지</label>
-    <input id="text" placeholder="비교할 문장" value="다람쥐 헌 쳇바퀴에 타고파" size="30">
-    <span id="status"></span>
-  </header>
+  <div class="bar">검수할 갈래 <div class="set" id="targets" role="group" aria-label="검수할 갈래"></div></div>
+  <div class="bar">
+    <div class="set" id="views" role="group" aria-label="보기">
+      <button class="toggle" data-view="unverified">미검수 <span></span></button>
+      <button class="toggle" data-view="fix">고칠 것 <span></span></button>
+      <button class="toggle" data-view="verified">검수 완료 <span></span></button>
+      <button class="toggle" data-view="changed">바뀐 음절 <span></span></button>
+      <button class="toggle" data-view="low">점수 낮은 순 <span></span></button>
+      <button class="toggle" data-view="emoji">이모지</button>
+    </div>
+  </div>
+  <div class="bar">
+    <button class="toggle" id="common" aria-pressed="true">자주 쓰는 2,350자</button>
+    <select id="cho" aria-label="초성"><option value="">초성 전체</option></select>
+    <select id="jung" aria-label="중성"><option value="">중성 전체</option></select>
+    <select id="jong" aria-label="종성"><option value="">종성 전체</option></select>
+    <input id="find" type="search" placeholder="글자 찾기" aria-label="글자 찾기">
+  </div>
+  <div class="bar"><span id="status"></span><span id="problem" role="alert"></span></div>
   <div id="errors"></div>
-  <div id="list" class="grid"></div>
+  <div id="list"></div>
 </main>
-<aside id="detail">글자를 누르면 쓴 조각과 점수가 보입니다.</aside>
+<aside>
+  <p id="empty">불러오는 중입니다.</p>
+  <!-- these elements stay across refreshes, so that a rebuild never clears what is being typed -->
+  <div id="detail" hidden>
+    <h2 id="name"></h2><span id="state"></span>
+    <div id="big" class="variants"></div>
+    <div class="hint">격자에 고칠 모양을 바로 그리세요. <span class="added"></span> 더한 칸 <span class="removed"></span> 지운 칸</div>
+    <div id="actions" class="bar">
+      <button id="verify">검수 완료 (V)</button>
+      <button id="fix">고칠 것 (X)</button>
+      <button id="clear">표시 지우기</button>
+      <button id="undo">되돌리기 (Z)</button>
+    </div>
+    <div id="why" hidden>
+      <input id="reason" placeholder="무엇을 고칠지 짧게 (비워도 됩니다)" aria-label="고칠 이유">
+      <button id="save">저장 (Enter)</button>
+      <button id="cancel">취소 (Esc)</button>
+    </div>
+    <h3>비슷한 글자와 다른 폰트</h3>
+    <div id="similar"></div>
+    <div id="others" class="kin"></div>
+    <input id="own" placeholder="여기에 적은 글을 모든 폰트로 나란히 보여 줍니다" aria-label="비교할 글">
+    <div id="typed"></div>
+    <details id="more"><summary>점수와 후보</summary><div id="inside"></div></details>
+    <h3>예문</h3>
+    <div id="none" hidden>이 글자가 든 예문이 없습니다.</div>
+    <div id="samples"></div>
+  </div>
+</aside>
 <script>
 const $ = (id) => document.getElementById(id);
-let selected = null;
+const PAGE = 300;
+let view = "unverified";
+let limit = PAGE;
+let selected = null; // the syllable in the panel
+let list = [], total = 0; // the loaded glyphs of the current view, and how many it has
+let place = 0; // where the selected glyph is in the list, or was before it left
+let variants = []; // id, cell and drawing area of each
+let undoable = null; // the syllable and variant undo would take back
+let shown = null; // the glyph actually drawn in the panel: what a mark is about
+let sample = null; // the last answer of /api/text, with the text of the reviewer apart as `typed`
+let kin = new Map(); // the syllables like the one in the panel, as the list shows them
+let cells = new Map(); // syllable to its element in the list
+let emoji = null; // the emoji the list shows instead of syllables, in that view
+let stroke = null; // the line being drawn over a glyph
+let unsaved = new Map(); // syllable and variant to the drawing the server has not shown us back yet
+let busy = 0, queue = Promise.resolve(); // posts go out one by one, in order
+let refreshes = 0, shows = 0, samples = 0; // only the latest request may draw
+
+const JAMO = {
+  cho: [..."ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"],
+  jung: [..."ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ"],
+  jong: ["받침 없음", ..."ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ"],
+};
+
+/// Jamo that look alike, so that syllables that differ only in them should look alike too.
+const ALIKE = {
+  jung: ["ㅏㅑㅐㅒㅓㅕㅔㅖㅣ", "ㅗㅛㅜㅠㅡ", "ㅘㅙㅚㅝㅞㅟㅢ"],
+  cho: ["ㄱㄲㅋ", "ㄴㄷㄸㅌㄹ", "ㅁㅂㅃㅍ", "ㅅㅆㅈㅉㅊ", "ㅇㅎ"],
+  jong: ["ㄱㄲㄳㅋ", "ㄴㄵㄶㄷㅌ", "ㄹㄺㄻㄼㄽㄾㄿㅀ", "ㅁㅂㅄㅍ", "ㅅㅆㅈㅊ", "ㅇㅎ"],
+};
+
+/// The fonts to compare with: the pixel size each was drawn for, and how many rows of the cell are above
+/// the baseline.
+const REFERENCES = [
+  { id: "갈무리7", file: "Galmuri7.woff2", cell: [8, 8], above: 7 },
+  { id: "달무리", file: "dalmoori.woff2", cell: [8, 8], above: 7 },
+  { id: "갈무리9", file: "Galmuri9.woff2", cell: [10, 10], above: 9 },
+  { id: "모나10", file: "Mona10.woff2", cell: [10, 10], above: 9 },
+  { id: "갈무리11", file: "Galmuri11.woff2", cell: [12, 12], above: 11 },
+  { id: "갈무리11 굵게", file: "Galmuri11-Bold.woff2", cell: [12, 12], above: 11 },
+  { id: "모나8x12", file: "Mona8x12.woff2", cell: [8, 12], above: 10 },
+  { id: "모나12", file: "Mona12.woff2", cell: [12, 12], above: 10 },
+  { id: "모나12 굵게", file: "Mona12-Bold.woff2", cell: [12, 12], above: 10 },
+  { id: "갈무리14", file: "Galmuri14.woff2", cell: [15, 15], above: 14 },
+  { id: "Neo둥근모", file: "neodgm.woff2", cell: [16, 16], above: 12 },
+  { id: "DOS이야기 굵게", file: "DOSIyagiBoldface.ttf", cell: [16, 16], above: 14 },
+];
+
+// what this browser remembers; the page works without it
+const recall = (key, otherwise) => { try { return localStorage.getItem(key) ?? otherwise; } catch { return otherwise; } };
+const remember = (key, value) => { try { localStorage.setItem(key, value); } catch {} };
+let target = recall("target", ""); // the variant being reviewed: the list, the counts and the marks are about it
 
 function el(tag, text, cls) {
   const e = document.createElement(tag);
@@ -45,37 +191,233 @@ function el(tag, text, cls) {
   return e;
 }
 
-function draw(rows, scale) {
+/// How many times as large a font is drawn, so that every cell comes out about as tall as the tallest one.
+const grow = (v, all) => Math.max(1, Math.round(Math.max(...all.map((o) => o.cell[1])) / v.cell[1]));
+
+/// A canvas of `width` by `height` screen pixels, shown without any scaling.
+function canvas(width, height) {
   const c = document.createElement("canvas");
-  c.width = rows[0].length * scale;
-  c.height = rows.length * scale;
+  c.width = width;
+  c.height = height;
+  c.style.width = `${width / devicePixelRatio}px`;
+  c.style.height = `${height / devicePixelRatio}px`;
   const g = c.getContext("2d");
   g.fillStyle = "#f4f4f4";
-  g.fillRect(0, 0, c.width, c.height);
+  g.fillRect(0, 0, width, height);
   g.fillStyle = "#111";
-  rows.forEach((row, y) => [...row].forEach((p, x) => p === "#" && g.fillRect(x * scale, y * scale, scale, scale)));
+  return [c, g];
+}
+
+/// Syllables that between them reach the top and the bottom of what a font draws.
+const FULL = "를뷁꽃홍쀓";
+
+/// The whole number of screen pixels per pixel at which syllables `height` pixels tall come nearest to the
+/// one height all fonts are compared at.
+const fit = (height) => Math.max(1, Math.round(zoom(42) / height));
+
+function paint(g, rows, left, top, scale) {
+  rows.forEach((row, y) => [...row].forEach((p, x) => p === "#" && g.fillRect(left + x * scale, top + y * scale, scale, scale)));
+}
+
+const zoom = (scale) => Math.max(1, Math.round(scale * devicePixelRatio));
+
+/// `s` is in screen pixels.
+function draw(rows, s) {
+  const [c, g] = canvas(rows[0].length * s, rows.length * s);
+  paint(g, rows, 0, 0, s);
   return c;
 }
 
-function cell(glyph) {
-  if (!glyph.after) return el("span", glyph.c, "cell");
-  const differs = glyph.before.join() !== glyph.after.join();
-  const b = el("button", undefined, differs ? "cell changed" : "cell");
-  if (differs) b.append(draw(glyph.before, 4), "→");
-  b.append(draw(glyph.after, 4), el("div", `${glyph.c} ${glyph.score.toFixed(1)}`));
-  b.onclick = () => { selected = glyph.c; show(); };
-  return b;
+/// The whole cell of a glyph with its pixel grid; `scale` is in screen pixels. `repaint` shows other rows,
+/// marking where they differ from `base`.
+function drawGrid(rows, [width, height], scale, base = rows) {
+  const [c, g] = canvas(width * scale + 1, height * scale + 1);
+  const dot = Math.max(1, Math.round(scale / 3)), edge = (scale - dot) >> 1;
+  c.repaint = (rows) => {
+    g.fillStyle = "#d9dbe0"; // the margin no glyph draws in
+    g.fillRect(0, 0, c.width, c.height);
+    g.fillStyle = "#f4f4f4";
+    g.fillRect(0, 0, base[0].length * scale, base.length * scale);
+    base.forEach((row, y) => [...row].forEach((was, x) => {
+      const is = rows[y][x];
+      if (is === "." && was === ".") return;
+      g.fillStyle = is === was ? "#111" : is === "#" ? "#06c" : "#f6b8ae";
+      g.fillRect(x * scale, y * scale, scale, scale);
+      if (is === "#") return;
+      g.fillStyle = "#b00";
+      g.fillRect(x * scale + edge, y * scale + edge, dot, dot);
+    }));
+    g.fillStyle = "#8a9bb5";
+    for (let x = 0; x <= width; x++) g.fillRect(x * scale, 0, 1, c.height);
+    for (let y = 0; y <= height; y++) g.fillRect(0, y * scale, c.width, 1);
+  };
+  c.repaint(rows);
+  return c;
 }
 
-function paint(rows, scale) {
-  const c = document.createElement("canvas");
-  c.width = rows[0].length * scale;
-  c.height = rows.length * scale;
-  const g = c.getContext("2d");
+/// Lets the pointer draw on a grid. The first pixel decides whether the whole stroke fills or clears.
+function drawable(paper, rows, scale, c, id) {
+  paper.classList.add("paper");
+  const at = (e) => {
+    const box = paper.getBoundingClientRect();
+    return [e.clientX - box.left, e.clientY - box.top].map((d) => Math.floor((d / box.width) * paper.width / scale));
+  };
+  const inside = (x, y) => rows[y]?.[x] !== undefined;
+  const put = (x, y) => { if (inside(x, y)) stroke.rows[y] = stroke.rows[y].slice(0, x) + stroke.ink + stroke.rows[y].slice(x + 1); };
+  const mine = (e) => stroke?.pointer === e.pointerId;
+  const drag = (e) => {
+    const [[x0, y0], [x1, y1]] = [stroke.last, at(e)];
+    // a quick pointer skips pixels: fill the line between
+    const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
+    for (let i = 1; i <= steps; i++) put(Math.round(x0 + ((x1 - x0) * i) / steps), Math.round(y0 + ((y1 - y0) * i) / steps));
+    stroke.last = [x1, y1];
+    paper.repaint(stroke.rows);
+    preview(c);
+  };
+  paper.onpointerdown = (e) => {
+    const [x, y] = at(e);
+    if (stroke || e.button !== 0 || !inside(x, y)) return;
+    paper.setPointerCapture(e.pointerId);
+    stroke = { key: c + id, pointer: e.pointerId, rows: [...rows], ink: rows[y][x] === "#" ? "." : "#", last: [x, y] };
+    put(x, y);
+    paper.repaint(stroke.rows);
+    preview(c);
+  };
+  // one event may stand for several moves, and a stroke may have turned between them
+  paper.onpointermove = (e) => { if (mine(e)) for (const step of [...e.getCoalescedEvents(), e]) drag(step); };
+  paper.onpointerup = (e) => {
+    if (!mine(e)) return;
+    drag(e);
+    const drawn = stroke.rows;
+    stroke = null;
+    keep(c, id, drawn, { rows: drawn.join("/") });
+  };
+  paper.onpointercancel = paper.onlostpointercapture = (e) => { if (mine(e)) { stroke = null; drawPanel(); preview(c); } };
+}
+
+/// Shows `rows` at once and saves them: a drawing, or the glyph itself when its drawing goes away.
+function keep(c, v, rows, params) {
+  const key = c + v, mine = { rows, saved: false };
+  unsaved.set(key, mine);
+  drawPanel();
+  preview(c);
+  post("/api/draw", { c, v, ...params }, () => { mine.saved = true; }, () => {
+    if (unsaved.get(key) === mine) unsaved.delete(key);
+    drawPanel();
+    preview(c);
+  });
+}
+
+/// What a syllable looks like right now: the stroke under the pointer, what is on its way to the server,
+/// else the `rows` the server gave.
+const latest = (key, rows) => (stroke?.key === key ? stroke.rows : unsaved.get(key)?.rows ?? rows);
+
+/// Shows the syllable as it is being drawn in the sample texts and among the similar ones, without laying them out again.
+function preview(c) { for (const text of document.querySelectorAll("#samples canvas, #typed canvas, #similar canvas")) text.repaint(c); }
+
+/// Text in one variant, wrapped at `room` screen pixels, with the selected syllable highlighted. What the
+/// font lacks is a space of half a cell. `repaint` draws one syllable again wherever it stands.
+function drawText(glyphs, v, { id, cell: [width, height] }, scale, room) {
+  let x = 0, y = 0, right = 0;
+  const placed = glyphs.map((glyph) => {
+    const advance = (glyph.pictures ? width : width / 2) * scale;
+    if (x && x + advance > room) { x = 0; y += height * scale; }
+    const at = [glyph, x, y];
+    x += advance;
+    right = Math.max(right, x);
+    return at;
+  });
+  const [c, g] = canvas(right, y + height * scale);
+  const put = ([{ c, pictures }, left, top]) => {
+    if (!pictures) return;
+    g.fillStyle = c === selected ? "#ffe08a" : "#f4f4f4";
+    g.fillRect(left, top, width * scale, height * scale);
+    g.fillStyle = "#111";
+    paint(g, latest(c + id, pictures[v]), left, top, scale);
+  };
+  placed.forEach(put);
+  c.repaint = (only) => placed.filter(([glyph]) => glyph.c === only).forEach(put);
+  return c;
+}
+
+/// The fonts that have loaded.
+const loaded = () => REFERENCES.filter((f) => f.pictures);
+
+async function loadFonts() {
+  await Promise.all(REFERENCES.map(async (f) => {
+    try {
+      document.fonts.add(await new FontFace(`reference ${f.file}`, `url("/reference/${f.file}")`).load());
+      f.pictures = new Map();
+      const inked = [...FULL].flatMap((c) => pictureOf(f, c).flatMap((row, y) => (row.includes("#") ? [y] : [])));
+      f.ink = [Math.min(...inked), Math.max(...inked) + 1];
+    } catch {
+      problem(`${f.id} 폰트를 불러오지 못했습니다`);
+    }
+  }));
+  drawOthers();
+  drawTyped();
+}
+
+/// The pixels of a syllable in another font, in the form the server gives ours: drawn large, then read at
+/// the middle of each pixel, so that no smoothing is left.
+function pictureOf(f, c) {
+  const known = f.pictures.get(c);
+  if (known) return known;
+  const [width, height] = f.cell, scale = 8;
+  const paper = document.createElement("canvas");
+  paper.width = width * scale;
+  paper.height = height * scale;
+  const g = paper.getContext("2d", { willReadFrequently: true });
+  g.font = `${height * scale}px "reference ${f.file}"`;
+  g.fillText(c, 0, f.above * scale);
+  const { data } = g.getImageData(0, 0, paper.width, paper.height);
+  const inked = (x, y) => data[((y * scale + scale / 2) * paper.width + x * scale + scale / 2) * 4 + 3] > 127;
+  const rows = Array.from({ length: height }, (_, y) => Array.from({ length: width }, (_, x) => (inked(x, y) ? "#" : ".")).join(""));
+  f.pictures.set(c, rows);
+  return rows;
+}
+
+/// The syllables that swap one jamo for one that looks like it, a row for each place of the jamo.
+function similar(c) {
+  const code = c.charCodeAt(0) - 0xac00;
+  const at = { cho: Math.floor(code / 588), jung: Math.floor(code / 28) % 21, jong: code % 28 };
+  const swap = (place, i) => { const to = { ...at, [place]: i }; return String.fromCharCode(0xac00 + (to.cho * 21 + to.jung) * 28 + to.jong); };
+  return [["모음", "jung"], ["초성", "cho"], ["받침", "jong"]].map(([name, place]) => {
+    const family = ALIKE[place].find((jamo) => jamo.includes(JAMO[place][at[place]])) ?? "";
+    return [name, [...family].map((jamo) => swap(place, JAMO[place].indexOf(jamo)))];
+  }).filter(([, all]) => all.length);
+}
+
+function drawSimilar() {
+  const v = variants.findIndex((v) => v.id === target), spec = variants[v];
+  $("similar").replaceChildren(...similar(shown.c).map(([name, all]) => {
+    const row = el("div", undefined, "kin");
+    row.append(el("span", name), ...all.filter((c) => kin.has(c)).map((c) => {
+      const glyph = kin.get(c), b = el("button");
+      b.append(drawText([glyph], v, spec, fit(spec.draw[1]), Infinity), el("div", c + status(glyph)));
+      b.ariaCurrent = String(c === shown.c);
+      b.onclick = () => select(c);
+      return b;
+    }));
+    return row;
+  }));
+}
+
+function drawOthers() {
+  if (!shown) return;
+  $("others").replaceChildren(el("span", "폰트"), ...loaded().map((f) => {
+    const [top, bottom] = f.ink;
+    return figure(draw(pictureOf(f, shown.c).slice(top, bottom), fit(bottom - top)), f.id);
+  }));
+}
+
+/// Rows of colours, `null` where transparent; `s` is in screen pixels.
+function drawColours(rows, s) {
+  const [c, g] = canvas(rows[0].length * s, rows.length * s);
   // a checkerboard under the transparent pixels, so that white ones show
   rows.forEach((row, y) => row.forEach((colour, x) => {
     g.fillStyle = colour ?? ((x + y) % 2 ? "#ddd" : "#f4f4f4");
-    g.fillRect(x * scale, y * scale, scale, scale);
+    g.fillRect(x * s, y * s, s, s);
   }));
   return c;
 }
@@ -84,67 +426,406 @@ function emojiCell(emoji) {
   const box = el("div", undefined, "emoji");
   box.append(el("div", `${emoji.text} ${emoji.code}`));
   for (const variant of emoji.variants) {
-    const figure = el("figure");
     // the same height on screen for every variant: 7px pictures twice as large
-    if (variant.rows) figure.append(paint(variant.rows, 112 / variant.rows.length), draw(variant.mono, 112 / variant.mono.length));
-    else figure.append(el("div", variant.size ? `${variant.size} 그림 없음` : "이모지를 쓰지 않는 갈래"));
-    figure.append(el("figcaption", `${variant.v} 색 · 단색`));
-    box.append(figure);
+    const scale = (rows) => Math.max(1, Math.round(zoom(112) / rows.length));
+    const pictures = el("div");
+    if (variant.rows) pictures.append(drawColours(variant.rows, scale(variant.rows)), draw(variant.mono, scale(variant.mono)));
+    else pictures.textContent = variant.size ? `${variant.size} 그림 없음` : "이모지를 쓰지 않는 갈래";
+    box.append(figure(pictures, `${variant.v} 색 · 단색`));
   }
   return box;
 }
 
 async function get(path, params) {
-  const query = new URLSearchParams({ v: $("variant").value, ...params });
-  const r = await fetch(`${path}?${query}`);
+  const r = await fetch(`${path}?${new URLSearchParams(params)}`);
   if (!r.ok) throw new Error(`${path}: ${r.status}`);
   return r.json();
 }
 
-function diagnostics(list) {
-  $("errors").textContent = list.map((d) => `${d.file}:${d.line}: ${d.warning ? "warning" : "error"}: ${d.message}`).join("\n");
+function problem(text) { $("problem").textContent = text; }
+const report = (e) => problem(String(e));
+
+const same = (a, b) => a.join() === b.join();
+const reviewed = (g) => g.drawn || (g.mark && !g.stale);
+const finding = () => (/[가-힣]/.test($("find").value) ? $("find").value : null);
+
+function cell(glyph) {
+  const key = JSON.stringify(glyph);
+  const old = cells.get(glyph.c);
+  if (old?.key === key) return old;
+  const b = el("button", undefined, ["cell", glyph.changed && "changed", glyph.drawn ? "fix" : glyph.stale ? "stale" : glyph.mark].filter(Boolean).join(" "));
+  b.key = key;
+  const gap = zoom(6);
+  const scales = variants.map((v) => zoom(2) * grow(v, variants));
+  const width = glyph.pictures.reduce((sum, rows, i) => sum + rows[0].length * scales[i] + gap, -gap);
+  const [c, g] = canvas(width, Math.max(...glyph.pictures.map((rows, i) => rows.length * scales[i])));
+  let x = 0;
+  glyph.pictures.forEach((rows, i) => { paint(g, rows, x, 0, scales[i]); x += rows[0].length * scales[i] + gap; });
+  b.append(c, el("div", glyph.c + (glyph.drawn ? " ✎" : "") + (glyph.stale ? " 재검수" : { verified: " ✓", fix: " 고칠 것" }[glyph.mark] ?? "")));
+  if (glyph.reason) { b.append(el("div", glyph.reason)); b.title = glyph.reason; }
+  b.onclick = () => select(glyph.c);
+  return b;
+}
+
+const status = (g) => (g.drawn ? " ✎" : g.stale ? " 재검수" : { verified: " ✓", fix: " 고칠 것" }[g.mark] ?? "");
+
+function drawList() {
+  if (emoji) {
+    cells = new Map();
+    $("list").replaceChildren(...emoji.map(emojiCell));
+    return;
+  }
+  const next = new Map(list.map((g) => [g.c, cell(g)]));
+  const now = [...next.values()];
+  const old = $("list").children;
+  if (now.length !== old.length || now.some((e, i) => e !== old[i])) $("list").replaceChildren(...now);
+  cells = next;
+  highlight();
+}
+
+function highlight() {
+  for (const e of document.querySelectorAll(".cell.selected")) e.classList.remove("selected");
+  cells.get(selected)?.classList.add("selected");
+}
+
+function reveal() { cells.get(selected)?.scrollIntoView({ block: "nearest" }); }
+
+function more() {
+  if (list.length >= total || limit > list.length) return;
+  limit += PAGE;
+  refresh().catch(report);
+}
+
+function select(c) {
+  problem("");
+  if (c !== selected) closeWhy();
+  selected = c;
+  position();
+  highlight();
+  reveal();
+  show().catch(report);
+  if (list.findIndex((g) => g.c === c) >= list.length - 50) more();
+}
+
+/// Another list: start from its first glyph.
+function restart() {
+  problem("");
+  closeWhy();
+  limit = PAGE;
+  selected = null;
+  place = 0;
+  $("list").scrollTop = 0;
+  refresh().catch(report);
+}
+
+/// Remembers where the selected glyph is. A glyph that left the list, as one does when it is drawn over,
+/// keeps its place: the glyph after it is now there.
+function position() {
+  const at = list.findIndex((g) => g.c === selected);
+  if (at >= 0) place = at;
+  return at;
+}
+
+function drawTargets() {
+  const ids = variants.map((v) => v.id);
+  if (!same([...$("targets").children].map((b) => b.textContent), ids)) {
+    $("targets").replaceChildren(...ids.map((id) => {
+      const b = el("button", id, "toggle");
+      b.onclick = () => { target = id; remember("target", id); drawTargets(); restart(); };
+      return b;
+    }));
+  }
+  for (const b of $("targets").children) b.ariaPressed = String(b.textContent === target);
 }
 
 async function refresh() {
-  const view = document.querySelector("[name=view]:checked").value;
-  const state = await get("/api/state");
-  if (!$("variant").options.length) $("variant").append(...state.variants.map((v) => new Option(v, v)));
-  diagnostics(state.diags);
-  let glyphs = state.changed;
-  if (view === "low") glyphs = (await get("/api/low")).glyphs;
-  if (view === "text") glyphs = (await get("/api/text", { t: $("text").value })).glyphs;
-  const cells = view === "emoji" ? (await get("/api/emoji")).emoji.map(emojiCell) : glyphs.map(cell);
-  $("list").replaceChildren(...cells);
-  $("status").textContent = `#${state.version} · 바뀐 음절 ${state.changedTotal}` + (state.changedTotal > 300 ? " (300개 표시)" : "") + ` · 다시 만들기 ${state.rebuildMs}ms`;
-  if (selected) await show();
+  const turn = ++refreshes;
+  const find = finding();
+  // the emoji view is beside the syllable views: what the page knows of those still comes with the list
+  const emojiView = view === "emoji" && !find;
+  const params = { v: target, view: emojiView ? "unverified" : view, limit, common: $("common").ariaPressed === "true" ? 1 : 0 };
+  for (const name in JAMO) if ($(name).value) params[name] = $(name).value;
+  if (find) params.find = find;
+  const [answer, pictures] = await Promise.all([get("/api/list", params), emojiView ? get("/api/emoji", {}) : null]);
+  if (turn !== refreshes) return;
+  emoji = pictures?.emoji ?? null;
+  $("errors").textContent = answer.diags.map((d) => `${d.file}:${d.line}: ${d.warning ? "warning" : "error"}: ${d.message}`).join("\n");
+  if (JSON.stringify(variants) !== JSON.stringify(answer.variants)) cells = new Map(); // drawn at other sizes
+  ({ glyphs: list, total, undo: undoable, variants, variant: target } = answer);
+  if (emoji) [list, total] = [[], 0]; // nothing here to mark, draw or move through
+  drawTargets();
+  for (const b of $("views").children) {
+    b.ariaPressed = String(!find && b.dataset.view === view);
+    const count = b.querySelector("span");
+    if (count) count.textContent = answer.counts[b.dataset.view].toLocaleString();
+  }
+  $("status").textContent = (emoji ? `이모지 ${emoji.length.toLocaleString()}개` : `${find ? "찾은 글자" : "목록"} ${total.toLocaleString()}자`) + (answer.counts.stale ? ` · 재검수 ${answer.counts.stale}` : "") + ` · 다시 만들기 ${answer.rebuildMs}ms`;
+  selected ??= list[0]?.c ?? null;
+  position();
+  drawList();
+  await show();
 }
 
 async function show() {
-  const g = await get("/api/glyph", { c: selected });
-  const out = [el("h2", `${g.c}  점수 ${g.score.toFixed(2)}`), draw(g.before, 10), "→", draw(g.after, 10)];
-  if (g.override) out.push(el("div", `음절 override: ${g.override}`));
-  out.push(el("h3", "틀"), el("div", `${g.frame.chosen} · 감점 ${g.frame.penalty.toFixed(2)} · 초성 19자 합 ${g.frame.total.toFixed(1)}`));
-  g.frame.others.forEach((o) => out.push(el("div", `탈락 ${o.total.toFixed(1)} ${o.frame}`, "lost")));
-  for (const p of g.parts) {
-    out.push(el("h3", `${p.jamo} (${p.form}) ${p.width}×${p.height} @ ${p.at}`), el("div", p.sources.join(", ")));
-    if (p.override) out.push(el("div", "조각 override:"), draw(p.override, 8));
-    p.candidates.forEach((c, i) => {
-      const box = el("div", undefined, i ? "lost" : "");
-      const terms = Object.entries(c.terms).filter(([, v]) => v).map(([k, v]) => `${k} ${v.toFixed(2)}`).join(", ");
-      box.append(draw(c.bitmap, 6), ` ${i ? "탈락" : "선택"} 감점 ${c.cost.toFixed(2)} [${terms}]`, el("div", c.how));
-      if (c.rejected) box.append(el("div", `탈락 이유: ${c.rejected}`));
-      out.push(box);
-    });
-    out.push(el("div", `같은 조각을 쓰는 음절 ${p.sameCount}`), el("div", p.same + (p.sameCount > 400 ? "…" : ""), "same"));
+  const turn = ++shows;
+  $("empty").hidden = selected !== null;
+  $("detail").hidden = selected === null;
+  if (selected === null) {
+    shown = null;
+    $("empty").textContent = emoji ? "이모지는 보기만 합니다." : view === "unverified" && !finding() ? "검수할 글자가 없습니다." : "이 목록에는 글자가 없습니다.";
+    return;
   }
-  $("detail").replaceChildren(...out);
+  // what is saved by now is in the answer; the rest is not
+  const saved = [...unsaved].filter(([, u]) => u.saved);
+  const alike = similar(selected).flatMap(([, all]) => all).join("");
+  const [glyph, near] = await Promise.all([get("/api/glyph", { c: selected }), get("/api/list", { v: target, find: alike }), showSamples()]);
+  if (turn !== shows) return;
+  for (const [key, u] of saved) if (unsaved.get(key) === u) unsaved.delete(key);
+  shown = glyph;
+  kin = new Map(near.glyphs.map((g) => [g.c, g]));
+  drawPanel();
 }
 
-const report = (e) => { $("status").textContent = String(e); };
-for (const input of document.querySelectorAll("select, [name=view]")) input.onchange = () => refresh().catch(report);
-$("text").oninput = () => { document.querySelector("[value=text]").checked = true; refresh().catch(report); };
+async function showSamples() {
+  const turn = ++samples;
+  const text = $("own").value;
+  const answer = await get("/api/text", { c: selected, t: text });
+  if (turn !== samples || selected === null) return;
+  answer.typed = text.trim() ? answer.lines.pop() : null; // the server puts it last
+  sample = answer;
+  drawSamples();
+  drawTyped();
+}
+
+// the room inside the panel, in screen pixels
+const room = () => Math.floor($("detail").clientWidth * devicePixelRatio);
+
+function drawSamples() {
+  $("none").hidden = sample.lines.length > 0;
+  $("samples").replaceChildren(...(sample.lines.length ? sample.variants : []).map((v, i) => sampleBox(sample.lines, i, v, [zoom(1), zoom(1) * 2].map((scale) => scale * grow(v, sample.variants)))));
+}
+
+/// The lines in one font, at each of the scales.
+function sampleBox(lines, i, font, scales) {
+  const box = el("div", `${font.id} · ${scales.map((scale) => `${scale}배`).join(", ")}`, "sample");
+  for (const scale of scales) for (const line of lines) box.append(drawText(line, i, font, scale, room()));
+  return box;
+}
+
+/// The reviewer's own text in our variants, then in every other font, all equally tall. What ours lack is blank in all of them.
+function drawTyped() {
+  const line = sample?.typed;
+  $("typed").replaceChildren(...(line ? [
+    ...sample.variants.map((v, i) => sampleBox([line], i, v, [fit(v.draw[1])])),
+    ...loaded().map((f) => sampleBox([line.map((g) => (g.pictures ? { c: g.c, pictures: [pictureOf(f, g.c)] } : g))], 0, f, [fit(f.ink[1] - f.ink[0])])),
+  ] : []));
+}
+
+/// How large a pixel is when `share` whole cells, all of one size, fill the panel.
+function gridScale(v, share) {
+  const size = Math.min(zoom(256), Math.floor((room() - share * zoom(14)) / share / 16) * 16);
+  return Math.max(2, Math.floor(size / v.cell[1]));
+}
+
+function figure(grid, ...caption) {
+  const out = el("figure"), under = el("figcaption");
+  under.append(...caption);
+  out.append(grid, under);
+  return out;
+}
+
+/// The glyph to draw over, with the button that drops the drawing.
+function sheet(c, v, share) {
+  const { id, after } = v, spec = variants.find((s) => s.id === id), scale = gridScale(spec, share);
+  const rows = unsaved.get(c + id)?.rows ?? v.drawn ?? after;
+  const grid = drawGrid(rows, spec.cell, scale, after);
+  drawable(grid, rows, scale, c, id);
+  const erase = el("button", "그림 지우기");
+  erase.disabled = same(rows, after);
+  erase.onclick = () => keep(c, id, after, {});
+  return figure(grid, el("span", id + status(v), id === target ? "target" : ""), erase);
+}
+
+/// The variant being reviewed, of the glyph in the panel.
+const reviewing = () => shown.variants.find((v) => v.id === target);
+
+function drawPanel() {
+  // a stroke holds on to its grid; its end draws the panel
+  if (stroke || !shown) return;
+  const c = shown.c, g = reviewing();
+  const verdict = g.mark === "fix" ? "고칠 것" + (g.reason ? `: ${g.reason}` : "") : "✓ 검수 완료";
+  $("name").textContent = c;
+  $("state").textContent = `${target}: ` + (g.drawn ? "✎ 고칠 모양을 그려 두었습니다" + (g.mark === "fix" && g.reason ? `: ${g.reason}` : "") : !g.mark ? "아직 검수하지 않았습니다" : g.stale ? `표시한 뒤 그림이 바뀌었습니다 (전 표시: ${verdict})` : verdict);
+  $("verify").textContent = `${target} 검수 완료 (V)`;
+  $("fix").textContent = `${target} 고칠 것 (X)`;
+  $("verify").ariaPressed = String(g.mark === "verified" && !g.stale && !g.drawn);
+  $("fix").ariaPressed = String(g.mark === "fix" && !g.stale);
+  $("clear").disabled = !g.mark;
+  $("undo").disabled = !undoable;
+  $("undo").textContent = undoable ? `${undoable.c} ${undoable.v} 되돌리기 (Z)` : "되돌리기 (Z)";
+  $("big").replaceChildren(...shown.variants.map((v) => sheet(c, v, shown.variants.length)));
+  drawSimilar();
+  drawOthers();
+  drawInside();
+}
+
+function drawInside() {
+  $("inside").replaceChildren(...($("more").open && shown ? shown.variants.flatMap(explain) : []));
+}
+
+function explain(v) {
+  const times = grow(variants.find((s) => s.id === v.id), variants);
+  const out = [el("h3", `${v.id} · 점수 ${v.score.toFixed(2)}`)];
+  if (v.override) out.push(el("div", `음절 override: ${v.override}`, "part"));
+  out.push(el("div", `틀 ${v.frame.chosen} · 감점 ${v.frame.penalty.toFixed(2)} · 초성 19자 합 ${v.frame.total.toFixed(1)}`, "part"));
+  for (const o of v.frame.others) out.push(el("div", `탈락 ${o.total.toFixed(1)} ${o.frame}`, "lost part"));
+  for (const p of v.parts) {
+    const part = el("div", undefined, "part");
+    part.append(el("h3", `${p.jamo} (${p.form}) ${p.width}×${p.height} @ ${p.at}`), el("div", p.sources.join(", ")));
+    if (p.override) part.append(el("div", "조각 override:"), draw(p.override, zoom(8 * times)));
+    p.candidates.forEach((c, i) => {
+      const box = el("div", undefined, i ? "lost" : "");
+      const terms = Object.entries(c.terms).filter(([, cost]) => cost).map(([name, cost]) => `${name} ${cost.toFixed(2)}`).join(", ");
+      box.append(draw(c.bitmap, zoom(6 * times)), ` ${i ? "탈락" : "선택"} 감점 ${c.cost.toFixed(2)} [${terms}]`, el("div", c.how));
+      if (c.rejected) box.append(el("div", `탈락 이유: ${c.rejected}`));
+      part.append(box);
+    });
+    part.append(el("div", `같은 조각을 쓰는 음절 ${p.sameCount}`), el("div", p.same + (p.sameCount > 400 ? "…" : "")));
+    out.push(part);
+  }
+  return out;
+}
+
+/// Where to go after marking `c`: the next glyph still to review, else simply the next one.
+function following(c) {
+  const at = list.findIndex((g) => g.c === c);
+  const [end, start] = at < 0 ? [place, place] : [at, at + 1];
+  const rest = [...list.slice(start), ...list.slice(0, end)];
+  return (rest.find((g) => !reviewed(g)) ?? list[start])?.c;
+}
+
+/// Posts after everything posted before; `then` gets the changed syllable, `failed` cleans up otherwise.
+function post(target, params, then, failed) {
+  busy++;
+  problem("");
+  queue = queue.then(async () => {
+    let failure = null, c;
+    try {
+      const r = await fetch(`${target}?${new URLSearchParams(params)}`, { method: "POST" });
+      if (r.ok) ({ c } = await r.json());
+      else failure = await r.text();
+    } catch (e) {
+      failure = `저장하지 못했습니다 (${e.message})`;
+    }
+    if (failure === null) then(c);
+    else { problem(failure); failed?.(); }
+    await refresh();
+    reveal();
+  }).catch(report).finally(() => busy--);
+}
+
+function mark(as, why = "") {
+  if (!shown || shown.c !== selected) return;
+  const { c } = shown, v = target, { seen } = reviewing();
+  post("/api/mark", { c, v, as, why, seen }, () => {
+    if (selected !== c || target !== v) return;
+    closeWhy();
+    if (as === "none") return;
+    const next = following(c);
+    // a view this glyph may just have left starts over
+    if (next || ["unverified", "fix"].includes(view)) selected = next ?? null;
+  });
+}
+
+function undo() {
+  // what is still on its way out can be taken back as well
+  if (undoable || busy) post("/api/undo", {}, (c) => { if (c !== selected) closeWhy(); selected = c; });
+}
+
+function openWhy() {
+  if (!shown || shown.c !== selected) return;
+  if ($("why").hidden) $("reason").value = reviewing().reason ?? "";
+  $("why").hidden = false;
+  $("reason").focus();
+}
+
+function closeWhy() {
+  $("why").hidden = true;
+  $("reason").blur();
+}
+
+function move(step) {
+  const at = position();
+  const next = list[at >= 0 ? at + step : step > 0 ? place : place - 1];
+  if (next) select(next.c);
+}
+
+/// The nearest cell of the row above or below; rows differ in length as cells differ in width.
+function moveRow(down) {
+  const from = cells.get(selected);
+  if (!from) return move(down ? 1 : -1);
+  const middle = (e) => e.offsetLeft + e.offsetWidth / 2;
+  const beyond = list.filter((g) => { const top = cells.get(g.c).offsetTop; return down ? top > from.offsetTop : top < from.offsetTop; });
+  if (!beyond.length) return;
+  const top = cells.get(beyond.at(down ? 0 : -1).c).offsetTop;
+  const away = (g) => Math.abs(middle(cells.get(g.c)) - middle(from));
+  select(beyond.filter((g) => cells.get(g.c).offsetTop === top).reduce((a, b) => (away(b) < away(a) ? b : a)).c);
+}
+
+for (const name in JAMO) {
+  $(name).append(...JAMO[name].map((jamo, i) => new Option(jamo, i)));
+  // a focused select would take the keys meant for the glyphs
+  $(name).onchange = () => { $(name).blur(); $("find").value = ""; restart(); };
+}
+for (const b of $("views").children) b.onclick = () => { view = b.dataset.view; $("find").value = ""; restart(); };
+$("common").onclick = () => { $("common").ariaPressed = String($("common").ariaPressed !== "true"); $("find").value = ""; restart(); };
+$("find").oninput = restart;
+$("list").onscroll = () => { const l = $("list"); if (l.scrollTop + l.clientHeight > l.scrollHeight - 400) more(); };
+$("verify").onclick = () => mark("verified");
+$("fix").onclick = openWhy;
+$("clear").onclick = () => mark("none");
+$("undo").onclick = undo;
+$("save").onclick = () => mark("fix", $("reason").value);
+$("cancel").onclick = closeWhy;
+$("own").value = recall("own", "");
+$("own").oninput = () => { remember("own", $("own").value); if (selected) showSamples().catch(report); };
+$("more").open = recall("more", "") === "open";
+$("more").ontoggle = () => { remember("more", $("more").open ? "open" : ""); drawInside(); };
+$("reason").onkeydown = (e) => {
+  // Enter and Escape first belong to the syllable being composed
+  if (e.isComposing) return;
+  if (e.key === "Enter") mark("fix", $("reason").value);
+  else if (e.key === "Escape") closeWhy();
+  else return;
+  e.preventDefault();
+};
+for (const name of ["find", "own"]) $(name).onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) $(name).blur(); };
+
+document.onkeydown = (e) => {
+  if (stroke || e.target.matches("input, select") || e.altKey || e.shiftKey) return;
+  if ((e.ctrlKey || e.metaKey) && e.code !== "KeyZ") return;
+  // the key position, so that it also works with the Korean input method on
+  if (e.code === "KeyZ") { if (!e.repeat) undo(); }
+  else if (e.code === "KeyV") { if (!e.repeat) mark("verified"); }
+  else if (e.code === "KeyX") openWhy();
+  else if (e.code === "ArrowLeft") move(-1);
+  else if (e.code === "ArrowRight") move(1);
+  else if (e.code === "ArrowUp") moveRow(false);
+  else if (e.code === "ArrowDown") moveRow(true);
+  else return;
+  e.preventDefault();
+};
+
+loadFonts().catch(report);
+
+let ratio = devicePixelRatio;
+window.onresize = () => {
+  if (ratio !== devicePixelRatio) { ratio = devicePixelRatio; cells = new Map(); drawList(); }
+  if (shown && sample) { drawPanel(); drawSamples(); drawTyped(); }
+};
 const events = new EventSource("/events");
+events.onopen = () => problem("");
 events.onmessage = () => refresh().catch(report);
-events.onerror = () => { $("status").textContent = "서버 연결이 끊어졌습니다"; };
+events.onerror = () => problem("서버 연결이 끊어졌습니다");
 </script>
 </html>

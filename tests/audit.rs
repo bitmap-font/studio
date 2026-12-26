@@ -121,12 +121,16 @@ fn one_tick_and_two_stay_apart_in_the_thick_variants() {
 }
 
 /// Rings and boxes filled in or opened, as counted from the pixels. The bold variant's are all ㅂ
-/// or ㅃ in three rows, which no frame avoids; none of the numbers may grow.
+/// or ㅃ in three rows, which no frame avoids; none of the numbers may grow. (Variant 8 went from
+/// 3135 to 3141 with the four-row codas ㄹㅊㅎ drawn by hand, which leave the ㅂ of 빌 three rows,
+/// to 3144 with 걺공굶굻금, whose insides are drawn that way by hand, and to 3193 with the ㅎ of 후훅훈합
+/// and the ㅣ and ㅕ of 친힙년, which leave the ㅂ and ㅃ of 빋볃 the three rows that 받 has,
+/// and to 3210 with 낭냉닒힘 and their like, drawn by hand, and 왜웨뾔쀠, which follow 홰훼 and 뀌.)
 #[test]
 fn no_more_syllables_lose_an_inside() {
     let checked = check_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/bitkodi"), &Default::default());
     let (_, fonts) = checked.result.unwrap_or_else(|| panic!("{:?}", checked.diags));
-    for (id, most) in [("8", 3135), ("8x2", 72), ("16", 0)] {
+    for (id, most) in [("8", 3210), ("8x2", 72), ("16", 0)] {
         let closed = audit(fonts.iter().find(|f| f.variant.id == id).expect("the variant")).closed;
         assert!(closed.len() <= most, "variant {id}: {} syllables, e.g. {:?}", closed.len(), &closed[..closed.len().min(10)]);
     }

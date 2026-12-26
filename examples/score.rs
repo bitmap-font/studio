@@ -232,11 +232,11 @@ fn main() {
                 .collect()
         })
         .collect();
-    for corner in [true, false] {
+    for beak in [true, false] {
         let mut styled = project.clone();
-        styled.variants.iter_mut().filter(|v| v.id == "16").for_each(|v| v.iyagi_corner = corner);
+        styled.variants.iter_mut().filter(|v| v.id == "16").for_each(|v| v.beak = beak);
         for font in typeset(&styled, &Cache::default()).expect("typeset") {
-            if font.variant.id == "8" || (!corner && font.variant.id != "16") {
+            if font.variant.id == "8" || (!beak && font.variant.id != "16") {
                 continue;
             }
             let measure = |dx: usize, dy: usize| {
@@ -262,7 +262,7 @@ fn main() {
                 .unwrap();
             let (exact, iou, same) = measure(dx, dy);
             println!(
-                "variant {} corner={corner} offset=({dx},{dy}): identical syllables {exact}/11172, ink overlap (both/either) {:.1}%, equal pixels of 16x16 {:.1}%",
+                "variant {} beak={beak} offset=({dx},{dy}): identical syllables {exact}/11172, ink overlap (both/either) {:.1}%, equal pixels of 16x16 {:.1}%",
                 font.variant.id,
                 iou * 100.0,
                 same * 100.0
