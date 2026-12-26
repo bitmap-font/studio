@@ -2,8 +2,13 @@
 //!
 //! Labels: `각:` (whole syllable), `각@16:` (only in variant `16`),
 //! `ㄱ.onset.5x4:` (jamo piece; `onset`, `coda` or `vowel`), `ㄱ.onset.5x4.side@8:` (piece in one context and variant).
+//! `ㄱ.coda.6x2+ㅐㅔ:` (piece only next to one of these: finals, vowels, or both for an onset). Such a
+//! piece may be larger than its box, see [`crate::typeset`].
+//! `ㄱㅋ+ㅓ.vowel.3x4:` (vowel or coda only next to one of these onsets; may be followed by vowels and finals as above:
+//! `ㄱ+ㅓ.vowel.3x4+ㅝ:` is the ㅓ of ㅝ). `0` among the finals stands for having none (`ㅗ.vowel.7x3+ㅗ0:`).
 
 use crate::engine::Bitmap;
+use crate::project::{CODAS, ONSETS, VOWELS};
 use crate::source::Diag;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +21,10 @@ pub enum Target {
         width: usize,
         height: usize,
         form: Option<String>,
+        /// the vowels and finals it is drawn beside; empty for any
+        beside: Vec<char>,
+        /// the onsets it is drawn after; empty for any
+        after: Vec<char>,
     },
 }
 
@@ -32,8 +41,36 @@ impl Override {
     /// How narrow the condition is; the narrower override wins.
     pub fn narrowness(&self) -> usize {
         let form = matches!(&self.target, Target::Piece { form: Some(_), .. });
-        usize::from(self.variant.is_some()) + usize::from(form)
+        usize::from(self.variant.is_some()) + usize::from(form) + usize::from(self.asks())
     }
+
+    /// Whether it is a piece that asks for certain neighbours.
+    pub fn asks(&self) -> bool {
+        matches!(&self.target, Target::Piece { beside, after, .. } if !beside.is_empty() || !after.is_empty())
+    }
+}
+
+/// Stands among the finals of a condition for a syllable that has none.
+pub const NO_FINAL: char = '0';
+
+fn is_final(c: char) -> bool {
+    c == NO_FINAL || CODAS.contains(&c)
+}
+
+/// Whether a syllable of this vowel and final meets the condition of a piece label.
+pub fn stands_beside(beside: &[char], vowel: char, coda: Option<char>) -> bool {
+    let listed = |kind: fn(char) -> bool, own: char| !beside.iter().any(|c| kind(*c)) || beside.contains(&own);
+    listed(|c| VOWELS.contains(&c), vowel) && listed(is_final, coda.unwrap_or(NO_FINAL))
+}
+
+/// Whether some syllable meets both conditions.
+fn meet(a: &[char], b: &[char]) -> bool {
+    let overlap = |kind: fn(char) -> bool| {
+        let of = |list: &[char]| list.iter().copied().filter(|c| kind(*c)).collect::<Vec<_>>();
+        let (a, b) = (of(a), of(b));
+        a.is_empty() || b.is_empty() || a.iter().any(|c| b.contains(c))
+    };
+    overlap(|c| VOWELS.contains(&c)) && overlap(is_final)
 }
 
 /// Two overrides conflict when they are equally narrow and some glyph could match both.
@@ -51,9 +88,24 @@ pub fn conflicts(list: &[Override]) -> Vec<Diag> {
                         width: w,
                         height: h,
                         form: f,
+                        beside: n,
+                        after: o,
                     },
-                    Target::Piece { jamo, role, width, height, form },
-                ) => (j, r, w, h) == (jamo, role, width, height) && (f.is_none() || form.is_none() || f == form),
+                    Target::Piece {
+                        jamo,
+                        role,
+                        width,
+                        height,
+                        form,
+                        beside,
+                        after,
+                    },
+                ) => {
+                    (j, r, w, h) == (jamo, role, width, height)
+                        && (f.is_none() || form.is_none() || f == form)
+                        && meet(n, beside)
+                        && (o.is_empty() || after.is_empty() || o.iter().any(|c| after.contains(c)))
+                }
                 _ => false,
             };
             if same_variant && same_target && a.narrowness() == b.narrowness() {
@@ -70,14 +122,35 @@ fn label(text: &str) -> Option<(Target, Option<String>)> {
         Some(_) => return None,
         None => (text, None),
     };
+    // a piece has a dot, the onsets before it have none
+    let (after, body): (Vec<char>, _) = match body.split_once('+') {
+        Some((list, piece)) if !list.contains('.') && piece.contains('.') => (list.chars().collect(), piece),
+        _ => (Vec::new(), body),
+    };
+    if body.starts_with('+') || text.starts_with('+') {
+        return None;
+    }
+    let (body, beside) = match body.split_once('+') {
+        Some((_, "")) => return None,
+        Some((b, list)) => (b, list.chars().collect()),
+        None => (body, Vec::new()),
+    };
     let parts: Vec<&str> = body.split('.').collect();
     let single = |s: &str| {
         let mut chars = s.chars();
         chars.next().filter(|_| chars.next().is_none())
     };
     let target = match parts.as_slice() {
-        [syllable] => Target::Syllable(single(syllable).filter(|c| ('가'..='힣').contains(c))?),
+        [syllable] if beside.is_empty() => Target::Syllable(single(syllable).filter(|c| ('가'..='힣').contains(c))?),
         [jamo, role @ ("onset" | "coda" | "vowel"), size, form @ ..] => {
+            let allowed = |c: &char| match *role {
+                "coda" => VOWELS.contains(c),
+                // a vowel piece names whole vowels too: ㅓ stands in ㅓ and in ㅝ
+                _ => VOWELS.contains(c) || is_final(*c),
+            };
+            if !beside.iter().all(allowed) || !after.iter().all(|c| *role != "onset" && ONSETS.contains(c)) {
+                return None;
+            }
             let (w, h) = size.split_once('x')?;
             let form = match form {
                 [] => None,
@@ -90,6 +163,8 @@ fn label(text: &str) -> Option<(Target, Option<String>)> {
                 width: w.parse().ok()?,
                 height: h.parse().ok()?,
                 form,
+                beside,
+                after,
             }
         }
         _ => return None,

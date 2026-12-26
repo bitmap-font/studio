@@ -141,7 +141,7 @@ fn no_syllable_has_more_thin_strokes_than_before() {
 /// The part a pixel of the finished picture belongs to, as 0 onset, 1 vertical vowel, 2 horizontal
 /// vowel, 3 coda.
 fn owner(parts: &[(Rect, &Piece)], x: usize, y: usize) -> Option<usize> {
-    // a box holds its part's ink; the serif the paint style adds left of a corner may fall outside
+    // a box holds its part's ink; the beak left of a corner may fall outside
     // every box, next to the one it grew from
     let holding = |x: usize| parts.iter().find(|(r, _)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
     let (_, piece) = holding(x).or_else(|| holding(x + 1))?;

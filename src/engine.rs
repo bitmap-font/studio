@@ -282,7 +282,7 @@ pub struct Candidate {
     pub thinned: u64,
     /// human readable description of the line placement
     pub how: String,
-    /// pixels at the top-left and bottom-left corners, for the paint style
+    /// pixels at the top-left and bottom-left corners, where beaks go
     pub top_left: Vec<(usize, usize)>,
     pub bottom_left: Vec<(usize, usize)>,
 }

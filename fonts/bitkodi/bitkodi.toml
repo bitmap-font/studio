@@ -40,6 +40,19 @@ stroke = [1, 1]
 gap = 1
 min_gap = 0
 emoji = 7
+centered_coda = true
+
+# 세로모음 옆 받침의 [높이, 위 간격]. 단순한 받침은 낮춰 초성에 4줄을 주고, 복잡한 받침은 붙더라도 4줄을 준다.
+[variant.coda_rows]
+"ㄱ" = [2, 1]
+"ㄴ" = [2, 1]
+"ㅅ" = [2, 1]
+"ㄹ" = [4, 0]
+"ㅊ" = [4, 0]
+"ㅌ" = [4, 0]
+"ㅎ" = [4, 0]
+"ㅇ" = [3, 0]
+"ㅍ" = [3, 0]
 
 [[variant]]
 id = "8x2"
@@ -63,5 +76,5 @@ draw = [14, 14]
 stroke = [2, 1]
 gap = 1
 min_gap = 0
-corner = "iyagi"
 emoji = 14
+beak = true
