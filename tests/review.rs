@@ -354,6 +354,22 @@ fn undo_takes_back_the_latest_marks_one_by_one() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
 }
 
+/// A page that shows one syllable asks to undo that one only: another window may have added a step since.
+#[test]
+fn undo_of_one_syllable_leaves_the_step_of_another() {
+    let temp = committed_project();
+    let file = temp.0.join("human-verified.txt");
+    let review = Review::open(&temp.0, "HEAD").unwrap();
+    let glyph = |c: &str| review.get(&format!("/api/glyph?c={}", encode(c))).unwrap();
+    review.post(&mark_target(&glyph("가"), "verified")).unwrap();
+    review.post(&mark_target(&glyph("나"), "verified")).unwrap();
+    let both = std::fs::read_to_string(&file).unwrap();
+
+    assert_eq!(review.post(&format!("/api/undo?c={}", encode("가"))).unwrap_err().0, "409 Conflict");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), both);
+    assert_eq!(review.post(&format!("/api/undo?c={}", encode("나"))).unwrap()["c"], "나");
+}
+
 /// The human draws over a glyph: the picture is kept beside the sources until the font draws it.
 #[test]
 fn a_drawing_is_kept_until_the_font_matches_it() {

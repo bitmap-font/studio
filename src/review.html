@@ -266,6 +266,8 @@ function drawable(paper, rows, scale, c, id) {
   const put = (x, y) => { if (inside(x, y)) stroke.rows[y] = stroke.rows[y].slice(0, x) + stroke.ink + stroke.rows[y].slice(x + 1); };
   const mine = (e) => stroke?.pointer === e.pointerId;
   const drag = (e) => {
+    // a grid that went out of sight under the pointer has no size, and the line to the pointer would never end
+    if (!paper.getBoundingClientRect().width) return;
     const [[x0, y0], [x1, y1]] = [stroke.last, at(e)];
     // a quick pointer skips pixels: fill the line between
     const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
@@ -290,7 +292,9 @@ function drawable(paper, rows, scale, c, id) {
     drag(e);
     const drawn = stroke.rows;
     stroke = null;
-    keep(c, id, drawn, { rows: drawn.join("/") });
+    // the view may have changed under the pointer to the emoji, which puts the grid out of sight
+    if (view === "emoji" && !finding()) preview(c);
+    else keep(c, id, drawn, { rows: drawn.join("/") });
   };
   paper.onpointercancel = paper.onlostpointercapture = (e) => { if (mine(e)) { stroke = null; drawPanel(); preview(c); } };
 }
@@ -661,7 +665,7 @@ function drawPanel() {
   $("verify").ariaPressed = String(g.mark === "verified" && !g.stale && !g.drawn);
   $("fix").ariaPressed = String(g.mark === "fix" && !g.stale);
   $("clear").disabled = !g.mark;
-  $("undo").disabled = !undoable;
+  $("undo").disabled = !undoable || (view === "emoji" && undoable.c !== c);
   $("undo").textContent = undoable ? `${undoable.c} ${undoable.v} 되돌리기 (Z)` : "되돌리기 (Z)";
   $("big").replaceChildren(...shown.variants.map((v) => sheet(c, v, shown.variants.length)));
   drawSimilar();
@@ -738,8 +742,12 @@ function mark(as, why = "") {
 }
 
 function undo() {
+  // the last step may be on a syllable that is not on screen: the emoji view takes back only that of the one in
+  // the panel, and says so to the server, which may know of a later step than this page does
+  const only = view === "emoji";
+  if (only && (shown?.c !== selected || undoable?.c !== selected)) return;
   // what is still on its way out can be taken back as well
-  if (undoable || busy) post("/api/undo", {}, (c) => { if (c !== selected) closeWhy(); selected = c; });
+  if (undoable || busy) post("/api/undo", only ? { c: selected } : {}, (c) => { if (c !== selected) closeWhy(); selected = c; });
 }
 
 function openWhy() {
